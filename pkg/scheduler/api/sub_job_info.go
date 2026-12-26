@@ -19,6 +19,7 @@ package api
 import (
 	"fmt"
 	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -51,8 +52,13 @@ type SubJobInfo struct {
 	taskPriorities  map[int32]sets.Set[TaskID]
 
 	AllocatedHyperNode string
+	// NominatedHyperNode is the hyperNode chosen by gangpreempt/gangreclaim
+	// for this subJob. allocate honors it via a per-subJob fast path and
+	// clears it on commit. Held in the in-memory SchedulerCache; not persisted
+	// across restarts.
+	NominatedHyperNode string
 
-	networkTopology *scheduling.NetworkTopologySpec
+	NetworkTopology *scheduling.NetworkTopologySpec
 }
 
 func NewSubJobInfo(gid SubJobGID, uid SubJobID, job JobID, policy *scheduling.SubGroupPolicySpec, matchValues []string) *SubJobInfo {
@@ -70,7 +76,7 @@ func NewSubJobInfo(gid SubJobGID, uid SubJobID, job JobID, policy *scheduling.Su
 			sji.MinAvailable = *policy.SubGroupSize
 		}
 		if policy.NetworkTopology != nil {
-			sji.networkTopology = policy.NetworkTopology.DeepCopy()
+			sji.NetworkTopology = policy.NetworkTopology.DeepCopy()
 		}
 	}
 	if len(matchValues) > 0 {
@@ -83,24 +89,36 @@ func NewSubJobInfo(gid SubJobGID, uid SubJobID, job JobID, policy *scheduling.Su
 
 // IsHardTopologyMode return whether the subJob's network topology mode is hard and also return the highest allowed tier
 func (sji *SubJobInfo) IsHardTopologyMode() (bool, int) {
-	if sji.networkTopology == nil || sji.networkTopology.HighestTierAllowed == nil {
+	if sji.NetworkTopology == nil || sji.NetworkTopology.HighestTierAllowed == nil {
 		return false, 0
 	}
 
-	return sji.networkTopology.Mode == scheduling.HardNetworkTopologyMode, *sji.networkTopology.HighestTierAllowed
+	return sji.NetworkTopology.Mode == scheduling.HardNetworkTopologyMode, *sji.NetworkTopology.HighestTierAllowed
 }
 
 // IsSoftTopologyMode returns whether the subJob has configured network topologies with soft mode.
 func (sji *SubJobInfo) IsSoftTopologyMode() bool {
-	if sji.networkTopology == nil {
+	if sji.NetworkTopology == nil {
 		return false
 	}
-	return sji.networkTopology.Mode == scheduling.SoftNetworkTopologyMode
+	return sji.NetworkTopology.Mode == scheduling.SoftNetworkTopologyMode
 }
 
 // WithNetworkTopology returns whether the subJob has configured network topologies
 func (sji *SubJobInfo) WithNetworkTopology() bool {
-	return sji.networkTopology != nil
+	return sji.NetworkTopology != nil
+}
+
+// ConvertToHardTopology converts soft topology mode to hard mode with the given maxTier.
+// This allows soft-mode SubJobs to reuse the hard mode scheduling path with no HyperNode filtering,
+// since all real HyperNode tiers are less than maxTier (ClusterTopHyperNode tier).
+func (sji *SubJobInfo) ConvertToHardTopology(maxTier int) {
+	if sji.NetworkTopology == nil || sji.NetworkTopology.Mode != scheduling.SoftNetworkTopologyMode {
+		return
+	}
+	sji.NetworkTopology.Mode = scheduling.HardNetworkTopologyMode
+	sji.NetworkTopology.HighestTierAllowed = &maxTier
+	sji.NetworkTopology.HighestTierName = ""
 }
 
 func (sji *SubJobInfo) addTask(ti *TaskInfo) {
@@ -139,6 +157,11 @@ func (sji *SubJobInfo) deleteTask(ti *TaskInfo) {
 			}
 		}
 	}
+
+	// Clear NominatedHyperNode if the subJob scaled down to 0
+	if len(sji.Tasks) == 0 {
+		sji.NominatedHyperNode = ""
+	}
 }
 
 func (sji *SubJobInfo) getTaskHighestPriority() int32 {
@@ -155,7 +178,7 @@ func (sji *SubJobInfo) getTaskHighestPriority() int32 {
 // It first checks if the pod matches the policy's label selector. If not, returns nil.
 // Then, it collects values from the pod's labels corresponding to the policy's MatchLabelKeys.
 // If any key is missing or has an empty value, returns nil.
-// If no matching rules are configured, returns an empty slice indicating the default group.
+// If no MatchLabelKeys are configured, returns an empty slice, and all matching pods share one subjob of the policy.
 func getSubJobMatchValues(policy scheduling.SubGroupPolicySpec, pod *v1.Pod) []string {
 	// Check if the pod matches the label selector specified in the policy
 	if policy.LabelSelector != nil {
@@ -194,8 +217,8 @@ func getSubJobMatchValues(policy scheduling.SubGroupPolicySpec, pod *v1.Pod) []s
 		return matchValues
 	}
 
-	// Log when no matching rules are configured, using default group
-	klog.V(4).Infof("No MatchLabelKeys configured for policy, pod %s/%s uses default subjob group", pod.Namespace, pod.Name)
+	// Log when no MatchLabelKeys are configured, so the pod uses the single subjob of the policy
+	klog.V(4).Infof("No MatchLabelKeys configured for policy %q, pod %s/%s uses the single subjob of the policy", policy.Name, pod.Namespace, pod.Name)
 	return matchValues
 }
 
@@ -233,10 +256,12 @@ func (sji *SubJobInfo) ReadyTaskNum() int32 {
 	return int32(occupied)
 }
 
+// PendingBestEffortTaskNum counts pending tasks without scheduling requests.
+// These tasks can count toward sub-job readiness without allocation; DRA-only tasks cannot.
 func (sji *SubJobInfo) PendingBestEffortTaskNum() int32 {
 	count := 0
 	for _, task := range sji.TaskStatusIndex[Pending] {
-		if task.BestEffort {
+		if !task.HasSchedulingResourceRequests() {
 			count++
 		}
 	}
@@ -260,4 +285,50 @@ func (sji *SubJobInfo) AllocatedTaskNum() int32 {
 
 func (sji *SubJobInfo) CloneStatusFrom(source *SubJobInfo) {
 	sji.AllocatedHyperNode = source.AllocatedHyperNode
+	sji.NominatedHyperNode = source.NominatedHyperNode
+}
+
+// GetMinResources returns a conservative lower bound for the pending resources
+// needed to reach MinAvailable. Each dimension sums the smallest remaining
+// requests independently: heterogeneous tasks must not cause a false rejection
+// merely because a different feasible subset could meet the gang minimum.
+// Actual placement and gang checks remain authoritative.
+func (sji *SubJobInfo) GetMinResources() *Resource {
+	needed := int(sji.MinAvailable - sji.ReadyTaskNum() - sji.WaitingTaskNum() - sji.PendingBestEffortTaskNum())
+	result := EmptyResource()
+	if needed <= 0 {
+		return result
+	}
+	requests := make([]*Resource, 0, len(sji.TaskStatusIndex[Pending]))
+	names := sets.New[v1.ResourceName](v1.ResourceCPU, v1.ResourceMemory)
+	for _, task := range sji.TaskStatusIndex[Pending] {
+		if !task.HasSchedulingResourceRequests() {
+			continue
+		}
+		requests = append(requests, task.InitResreq)
+		for name := range task.InitResreq.ScalarResources {
+			names.Insert(name)
+		}
+	}
+	needed = min(needed, len(requests))
+	values := make([]float64, len(requests))
+	for name := range names {
+		for i, request := range requests {
+			values[i] = request.Get(name)
+		}
+		sort.Float64s(values)
+		var total float64
+		for _, value := range values[:needed] {
+			total += value
+		}
+		switch name {
+		case v1.ResourceCPU:
+			result.MilliCPU = total
+		case v1.ResourceMemory:
+			result.Memory = total
+		default:
+			result.SetScalar(name, total)
+		}
+	}
+	return result
 }

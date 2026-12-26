@@ -40,6 +40,7 @@ const (
 	DeviceBindAllocating = "allocating"
 	DeviceBindFailed     = "failed"
 	DeviceBindSuccess    = "success"
+	NodeLockAscend       = "hami.io/mutex.lock"
 
 	Ascend910Prefix        = "Ascend910"
 	Ascend910NetworkWeight = 10
@@ -56,10 +57,11 @@ type AscendDevice struct {
 	nodeRegisterAnno string
 	useUUIDAnno      string
 	noUseUUIDAnno    string
-	handshakeAnno    string
 	DeviceInfo       *devices.DeviceInfo
 	DeviceUsage      *devices.DeviceUsage
 	Score            float64
+	PodMap           map[string]*devices.DeviceUsage
+	hamiVnpuCore     bool
 }
 
 type AscendDevices struct {
@@ -70,13 +72,17 @@ type AscendDevices struct {
 }
 
 type RuntimeInfo struct {
-	UUID string `json:"UUID,omitempty"`
-	Temp string `json:"temp,omitempty"`
+	UUID   string `json:"UUID,omitempty"`
+	Temp   string `json:"temp,omitempty"`
+	Memory int64  `json:"memory,omitempty"`
+	Core   int32  `json:"core,omitempty"`
 }
 
 var (
 	AscendHAMiVNPUEnable bool
 	NodeLockEnable       bool
+
+	errInsufficientAscendDeviceCapacity = errors.New("no enough ascend device available")
 )
 
 func NewAscendDevices(name string, node *v1.Node) map[string]*AscendDevices {
@@ -90,11 +96,21 @@ func NewAscendDevices(name string, node *v1.Node) map[string]*AscendDevices {
 		klog.V(5).InfoS("cur config is null. call GetDefaultDevicesConfig")
 		curConfig = config.GetDefaultDevicesConfig()
 	}
-	devs := InitDevices(curConfig.VNPUs)
+	devs := InitDevices(curConfig.VNPUConfigs())
+	if node.Status.Allocatable == nil {
+		klog.V(3).Infof("Node %s does not have allocatable resources information", node.Name)
+		return ascendDevices
+	}
 	for _, dev := range devs {
-		nodeDevices, err := dev.GetNodeDevices(*node)
+		resourceName := dev.config.ResourceName
+		num, ok := node.Status.Allocatable[v1.ResourceName(resourceName)]
+		if !ok || num.IsZero() {
+			klog.V(3).Infof("Node %s does not have allocatable %s resource or value is 0", node.Name, resourceName)
+			continue
+		}
+		nodeDevices, nodeSupportHamiCore, err := dev.getNodeDevices(node, curConfig.VNPUs)
 		if err != nil {
-			klog.Warningf("Failed to get node devices. nodeName %s, deviceType %s, error %s", node.Name, dev.CommonWord(), err)
+			klog.Warningf("Failed to get node devices. nodeName %s, deviceType %s, error %v", node.Name, dev.CommonWord(), err)
 			continue
 		}
 		asDevices := &AscendDevices{
@@ -108,13 +124,14 @@ func NewAscendDevices(name string, node *v1.Node) map[string]*AscendDevices {
 				nodeRegisterAnno: dev.nodeRegisterAnno,
 				useUUIDAnno:      dev.useUUIDAnno,
 				noUseUUIDAnno:    dev.noUseUUIDAnno,
-				handshakeAnno:    dev.handshakeAnno,
 				DeviceInfo:       nd,
 				DeviceUsage: &devices.DeviceUsage{
 					Used:      0,
 					Usedmem:   0,
 					Usedcores: 0,
 				},
+				PodMap:       make(map[string]*devices.DeviceUsage),
+				hamiVnpuCore: nodeSupportHamiCore,
 			}
 			asDevices.Devices[nd.ID] = cur_dev
 			klog.V(5).Infof("add device. ID %s dev_info %+v", cur_dev.DeviceInfo.ID, cur_dev.DeviceInfo)
@@ -130,29 +147,21 @@ func GetAscendDeviceNames() []string {
 		klog.V(5).InfoS("cur config is null. call GetDefaultDevicesConfig")
 		curConfig = config.GetDefaultDevicesConfig()
 	}
-	deviceNames := make([]string, 0, len(curConfig.VNPUs))
-	for _, vnpu := range curConfig.VNPUs {
+	deviceNames := make([]string, 0, len(curConfig.VNPUConfigs()))
+	for _, vnpu := range curConfig.VNPUConfigs() {
 		deviceNames = append(deviceNames, vnpu.CommonWord)
 	}
 	return deviceNames
 }
 
-func (ads *AscendDevices) AddResourceUsage(id string, cores int32, mem int32) error {
-	dev, ok := ads.Devices[id]
-	if !ok {
-		return fmt.Errorf("ascend device %s not found", id)
-	}
+func (ads *AscendDevices) AddResourceUsage(dev *AscendDevice, cores int32, mem int32) error {
 	dev.DeviceUsage.Used++
 	dev.DeviceUsage.Usedcores += cores
 	dev.DeviceUsage.Usedmem += mem
 	return nil
 }
 
-func (ads *AscendDevices) SubResourceUsage(id string, cores int32, mem int32) error {
-	dev, ok := ads.Devices[id]
-	if !ok {
-		return fmt.Errorf("ascend device %s not found", id)
-	}
+func (ads *AscendDevices) SubResourceUsage(dev *AscendDevice, cores int32, mem int32) error {
 	dev.DeviceUsage.Used--
 	dev.DeviceUsage.Usedcores -= cores
 	dev.DeviceUsage.Usedmem -= mem
@@ -170,9 +179,10 @@ func (ads *AscendDevices) SubResource(pod *v1.Pod) {
 	if ads == nil {
 		return
 	}
-	ano_key := devices.InRequestDevices[ads.Type]
+	ano_key := devices.SupportDevices[ads.Type]
 	ano, ok := pod.Annotations[ano_key]
 	if !ok {
+		ads.subResourceByUID(pod)
 		return
 	}
 	con_devs, err := devices.DecodeContainerDevices(ano)
@@ -181,12 +191,36 @@ func (ads *AscendDevices) SubResource(pod *v1.Pod) {
 		return
 	}
 	for _, cono_dev := range con_devs {
-		ads.SubResourceUsage(cono_dev.UUID, cono_dev.Usedcores, cono_dev.Usedmem)
+		dev, ok := ads.Devices[cono_dev.UUID]
+		if !ok {
+			klog.Warningf("ascend device %s not found", cono_dev.UUID)
+			continue
+		}
+		if _, ok := dev.PodMap[string(pod.UID)]; ok {
+			delete(dev.PodMap, string(pod.UID))
+			ads.SubResourceUsage(dev, cono_dev.Usedcores, cono_dev.Usedmem)
+			klog.V(5).Infof("sub resource usage for pod %s. device %s usedmem %d usedcore %d", pod.Name, dev.DeviceInfo.ID, cono_dev.Usedmem, cono_dev.Usedcores)
+		}
+	}
+}
+
+func (ads *AscendDevices) subResourceByUID(pod *v1.Pod) {
+	if pod == nil {
+		return
+	}
+	for _, dev := range ads.Devices {
+		usage, ok := dev.PodMap[string(pod.UID)]
+		if !ok {
+			continue
+		}
+		delete(dev.PodMap, string(pod.UID))
+		ads.SubResourceUsage(dev, usage.Usedcores, usage.Usedmem)
+		klog.V(5).Infof("sub resource usage for pod %s by uid. device %s usedmem %d usedcore %d", pod.Name, dev.DeviceInfo.ID, usage.Usedmem, usage.Usedcores)
 	}
 }
 
 func (ads *AscendDevices) addResource(annotations map[string]string, pod *v1.Pod) {
-	ano_key := devices.InRequestDevices[ads.Type]
+	ano_key := devices.SupportDevices[ads.Type]
 	ano, ok := annotations[ano_key]
 	if !ok {
 		return
@@ -197,7 +231,20 @@ func (ads *AscendDevices) addResource(annotations map[string]string, pod *v1.Pod
 		return
 	}
 	for _, cono_dev := range con_devs {
-		ads.AddResourceUsage(cono_dev.UUID, cono_dev.Usedcores, cono_dev.Usedmem)
+		dev, ok := ads.Devices[cono_dev.UUID]
+		if !ok {
+			klog.Warningf("ascend device %s not found", cono_dev.UUID)
+			continue
+		}
+		if _, ok := dev.PodMap[string(pod.UID)]; !ok {
+			dev.PodMap[string(pod.UID)] = &devices.DeviceUsage{
+				Used:      1,
+				Usedcores: cono_dev.Usedcores,
+				Usedmem:   cono_dev.Usedmem,
+			}
+			ads.AddResourceUsage(dev, cono_dev.Usedcores, cono_dev.Usedmem)
+			klog.V(5).Infof("add resource usage for pod %s. device %s usedmem %d usedcore %d", pod.Name, dev.DeviceInfo.ID, cono_dev.Usedmem, cono_dev.Usedcores)
+		}
 	}
 }
 
@@ -206,7 +253,7 @@ func (ads *AscendDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 }
 
 func (ads *AscendDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if !AscendHAMiVNPUEnable {
+	if !devices.GetDeviceFlags().AscendHAMiVNPUEnable {
 		return false
 	}
 	randDev, err := ads.getFirstDevice()
@@ -233,6 +280,9 @@ func (ads *AscendDevices) HasDeviceRequest(pod *v1.Pod) bool {
 func (ads *AscendDevices) FilterNode(pod *v1.Pod, policy string) (int, string, error) {
 	_, err := ads.selectDevices(pod, policy)
 	if err != nil {
+		if errors.Is(err, errInsufficientAscendDeviceCapacity) {
+			return devices.Unschedulable, "no ascend device available", err
+		}
 		return devices.Error, "no ascend device available", err
 	}
 	klog.V(4).Infoln("ascend DeviceSharing successfully filters pods. device_type:", ads.Type)
@@ -286,18 +336,18 @@ func (ads *AscendDevices) ScoreNode(pod *v1.Pod, policy string) float64 {
 	return score
 }
 
-func (ads *AscendDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) error {
+func (ads *AscendDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*devices.DeviceReservation, error) {
 	klog.V(4).Infof("Allocate device %s to Pod %s", ads.Type, pod.Name)
-	if NodeLockEnable {
+	if devices.GetDeviceFlags().NodeLockEnable {
 		nodelock.UseClient(kubeClient)
-		err := nodelock.LockNode(ads.NodeName, ads.Type)
+		err := nodelock.LockNode(ads.NodeName, NodeLockAscend)
 		if err != nil {
-			return errors.Errorf("node %s locked for %s hami vnpu. lockname %s", ads.NodeName, pod.Name, err.Error())
+			return nil, errors.Errorf("node %s locked for %s hami vnpu. lockname %s", ads.NodeName, pod.Name, err.Error())
 		}
 	}
 	podDevs, err := ads.selectDevices(pod, ads.Policy)
 	if err != nil {
-		return errors.Errorf("failed to select ascend devices for pod %s: %v", pod.Name, err)
+		return nil, errors.Errorf("failed to select ascend devices for pod %s: %v", pod.Name, err)
 	}
 	annotations := ads.CreateAnnotations(pod, podDevs)
 
@@ -307,19 +357,39 @@ func (ads *AscendDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod)
 	annotations[util.DeviceBindPhase] = "allocating"
 	annotations[util.BindTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
 
-	err = devices.PatchPodAnnotations(kubeClient, pod, annotations)
-	if err != nil {
-		return err
-	}
-	if NodeLockEnable {
-		nodelock.ReleaseNodeLock(ads.NodeName, ads.Type)
-	}
 	klog.V(4).Infof("Allocate Success. device %s Pod %s", ads.Type, pod.Name)
-	return nil
+	return &devices.DeviceReservation{
+		DeviceType:  ads.Type,
+		Annotations: annotations,
+	}, nil
 }
 
-func (ads *AscendDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) error {
-	return nil
+func (ads *AscendDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) (*devices.DeviceReservation, error) {
+	if ads == nil || pod == nil {
+		return nil, nil
+	}
+	ads.SubResource(pod)
+	if pod.Annotations[util.DeviceBindPhase] == DeviceBindSuccess {
+		return nil, nil
+	}
+	keys := []string{
+		util.AssignedNodeAnnotations,
+		util.AssignedTimeAnnotations,
+		util.DeviceBindPhase,
+		util.BindTimeAnnotations,
+		"predicate-time",
+	}
+	for commonWord := range devices.InRequestDevices {
+		keys = append(keys,
+			devices.InRequestDevices[commonWord],
+			devices.SupportDevices[commonWord],
+			fmt.Sprintf("huawei.com/%s", commonWord),
+		)
+	}
+	return &devices.DeviceReservation{
+		DeviceType:  ads.Type,
+		Annotations: devices.AnnotationKeyMap(keys),
+	}, nil
 }
 
 func (ads *AscendDevices) GetIgnoredDevices() []string {
@@ -328,11 +398,51 @@ func (ads *AscendDevices) GetIgnoredDevices() []string {
 		return []string{""}
 	}
 	vnpuConfig := randDev.config
-	return []string{vnpuConfig.ResourceMemoryName}
+	return []string{vnpuConfig.ResourceMemoryName, fmt.Sprintf("%s-core", vnpuConfig.ResourceName)}
 }
 
 func (ads *AscendDevices) GetStatus() string {
 	return ""
+}
+
+// DeepCopy returns a deep copy of AscendDevices for use in dry-run simulation.
+func (ads *AscendDevices) DeepCopy() interface{} {
+	if ads == nil {
+		return nil
+	}
+	cp := &AscendDevices{
+		NodeName: ads.NodeName,
+		Type:     ads.Type,
+		Policy:   ads.Policy,
+		Devices:  make(map[string]*AscendDevice, len(ads.Devices)),
+	}
+	for id, dev := range ads.Devices {
+		newUsage := &devices.DeviceUsage{
+			Used:      dev.DeviceUsage.Used,
+			Usedmem:   dev.DeviceUsage.Usedmem,
+			Usedcores: dev.DeviceUsage.Usedcores,
+		}
+		newDev := &AscendDevice{
+			config:           dev.config,
+			nodeRegisterAnno: dev.nodeRegisterAnno,
+			useUUIDAnno:      dev.useUUIDAnno,
+			noUseUUIDAnno:    dev.noUseUUIDAnno,
+			DeviceInfo:       dev.DeviceInfo,
+			DeviceUsage:      newUsage,
+			Score:            dev.Score,
+			PodMap:           make(map[string]*devices.DeviceUsage),
+			hamiVnpuCore:     dev.hamiVnpuCore,
+		}
+		for k, v := range dev.PodMap {
+			newDev.PodMap[k] = &devices.DeviceUsage{
+				Used:      v.Used,
+				Usedmem:   v.Usedmem,
+				Usedcores: v.Usedcores,
+			}
+		}
+		cp.Devices[id] = newDev
+	}
+	return cp
 }
 
 func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (devices.PodSingleDevice, error) {
@@ -356,6 +466,13 @@ func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (dev
 	usedDevs := make([]*AscendDevice, 0)
 	for _, req := range reqs {
 		klog.V(5).Infof("req %+v", req)
+		if !isHAMiCoreMode(pod) {
+			err := verifyReq(req, dupDevs[0])
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		availableDevs := make([]*AscendDevice, 0)
 		for _, dev := range dupDevs {
 			selected := false
@@ -373,7 +490,7 @@ func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (dev
 		selectedDevs := make([]*AscendDevice, 0)
 		for _, dev := range availableDevs {
 			klog.V(5).Infof("check fit. req %+v dev_info %+v dev_usage %+v", req, dev.DeviceInfo, dev.DeviceUsage)
-			if !fit(&req, dev) {
+			if !fit(&req, dev, isHAMiCoreMode(pod)) {
 				klog.V(5).Infof("fit false. dev ID %s", dev.DeviceInfo.ID)
 				continue
 			}
@@ -385,7 +502,7 @@ func (ads *AscendDevices) selectDevices(pod *v1.Pod, schedulePolicy string) (dev
 		}
 		if req_nums > 0 {
 			klog.V(5).Infof("no enough ascend device available! raw req_nums %d cur req_nums %d", req.Nums, req_nums)
-			return nil, errors.Errorf("no enough ascend device available")
+			return nil, errors.WithStack(errInsufficientAscendDeviceCapacity)
 		}
 		if needTopology {
 			selectedDevs = selectDevicesWithTopology(int(req.Nums), selectedDevs)
@@ -418,8 +535,11 @@ func hasNetworkID(devices []*AscendDevice) bool {
 	return true
 }
 
-func fit(req *devices.ContainerDeviceRequest, dev *AscendDevice) bool {
+func fit(req *devices.ContainerDeviceRequest, dev *AscendDevice, isHAMiCore bool) bool {
 	if req.Type != dev.config.CommonWord {
+		return false
+	}
+	if isHAMiCore && !dev.hamiVnpuCore {
 		return false
 	}
 	deviceUsage := dev.DeviceUsage
@@ -430,13 +550,17 @@ func fit(req *devices.ContainerDeviceRequest, dev *AscendDevice) bool {
 	if deviceInfo.Devmem-deviceUsage.Usedmem < req.Memreq {
 		return false
 	}
-	if deviceInfo.Devcore-deviceUsage.Usedcores < req.Coresreq {
+	effectiveTotalCore := dev.DeviceInfo.Devcore
+	if isHAMiCore {
+		effectiveTotalCore = 100
+	}
+	if effectiveTotalCore-deviceUsage.Usedcores < req.Coresreq {
 		return false
 	}
-	if deviceInfo.Devcore == 100 && req.Coresreq == 100 && deviceUsage.Used > 0 {
+	if effectiveTotalCore == 100 && req.Coresreq == 100 && deviceUsage.Used > 0 {
 		return false
 	}
-	if deviceInfo.Devcore != 0 && deviceUsage.Usedcores == deviceInfo.Devcore && req.Coresreq == 0 {
+	if effectiveTotalCore != 0 && deviceUsage.Usedcores == effectiveTotalCore && req.Coresreq == 0 {
 		return false
 	}
 	return true
@@ -445,20 +569,28 @@ func fit(req *devices.ContainerDeviceRequest, dev *AscendDevice) bool {
 func getDeviceSnapshot(ads *AscendDevices) []*AscendDevice {
 	dupDevs := make([]*AscendDevice, 0, len(ads.Devices))
 	for _, dev := range ads.Devices {
-		dup_dev := &AscendDevice{
+		dupDev := &AscendDevice{
 			config:           dev.config,
 			nodeRegisterAnno: dev.nodeRegisterAnno,
 			useUUIDAnno:      dev.useUUIDAnno,
 			noUseUUIDAnno:    dev.noUseUUIDAnno,
-			handshakeAnno:    dev.handshakeAnno,
 			DeviceInfo:       dev.DeviceInfo,
 			DeviceUsage: &devices.DeviceUsage{
 				Used:      dev.DeviceUsage.Used,
 				Usedmem:   dev.DeviceUsage.Usedmem,
 				Usedcores: dev.DeviceUsage.Usedcores,
 			},
+			PodMap:       make(map[string]*devices.DeviceUsage),
+			hamiVnpuCore: dev.hamiVnpuCore,
 		}
-		dupDevs = append(dupDevs, dup_dev)
+		for k, v := range dev.PodMap {
+			dupDev.PodMap[k] = &devices.DeviceUsage{
+				Used:      v.Used,
+				Usedmem:   v.Usedmem,
+				Usedcores: v.Usedcores,
+			}
+		}
+		dupDevs = append(dupDevs, dupDev)
 	}
 	return dupDevs
 }
@@ -532,7 +664,6 @@ func InitDevices(config []config.VNPUConfig) []*AscendDevice {
 			nodeRegisterAnno: fmt.Sprintf("%s/node-register-%s", util.HAMiAnnotationsPrefix, commonWord),
 			useUUIDAnno:      fmt.Sprintf("%s/use-%s-uuid", util.HAMiAnnotationsPrefix, commonWord),
 			noUseUUIDAnno:    fmt.Sprintf("%s/no-use-%s-uuid", util.HAMiAnnotationsPrefix, commonWord),
-			handshakeAnno:    fmt.Sprintf("%s/node-handshake-%s", util.HAMiAnnotationsPrefix, commonWord),
 		}
 		sort.Slice(dev.config.Templates, func(i, j int) bool {
 			return dev.config.Templates[i].Memory < dev.config.Templates[j].Memory
@@ -541,7 +672,6 @@ func InitDevices(config []config.VNPUConfig) []*AscendDevice {
 		if !ok {
 			devices.InRequestDevices[commonWord] = fmt.Sprintf("%s/%s-devices-to-allocate", util.HAMiAnnotationsPrefix, commonWord)
 			devices.SupportDevices[commonWord] = fmt.Sprintf("%s/%s-devices-allocated", util.HAMiAnnotationsPrefix, commonWord)
-			// util.HandshakeAnnos[commonWord] = dev.handshakeAnno
 		}
 		devs = append(devs, dev)
 		klog.Infof("load ascend vnpu config %s: %v", commonWord, dev.config)
@@ -557,32 +687,42 @@ func (dev *AscendDevice) CommonWord() string {
 	return dev.config.CommonWord
 }
 
-func (dev *AscendDevice) GetNodeDevices(n v1.Node) ([]*devices.DeviceInfo, error) {
+func (dev *AscendDevice) getNodeDevices(n *v1.Node, conf config.VNPUsConfig) ([]*devices.DeviceInfo, bool, error) {
+	nodeSupportHamiCore := conf.HamiVnpuCore
+	if val, ok := n.Annotations[VNPUNodeSelectorAnnotation]; ok {
+		klog.V(5).Infof("hami-vnpu-core is %s in node %s annotation", val, n.Name)
+		if val == "true" {
+			nodeSupportHamiCore = true
+		} else {
+			nodeSupportHamiCore = false
+		}
+	}
 	anno, ok := n.Annotations[dev.nodeRegisterAnno]
 	if !ok {
-		return []*devices.DeviceInfo{}, fmt.Errorf("annos not found %s", dev.nodeRegisterAnno)
+		return []*devices.DeviceInfo{}, nodeSupportHamiCore, fmt.Errorf("annos not found %s", dev.nodeRegisterAnno)
 	}
 	nodeDevices, err := devices.UnMarshalNodeDevices(anno)
 	if err != nil {
 		klog.ErrorS(err, "failed to unmarshal node devices", "node", n.Name, "device annotation", anno)
-		return []*devices.DeviceInfo{}, err
+		return []*devices.DeviceInfo{}, nodeSupportHamiCore, err
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no ascend device found", "node", n.Name, "device annotation", anno)
-		return []*devices.DeviceInfo{}, errors.New("no device found on node")
+		return []*devices.DeviceInfo{}, nodeSupportHamiCore, errors.New("no device found on node")
 	}
-	return nodeDevices, nil
+	return nodeDevices, nodeSupportHamiCore, nil
 }
 
 func (dev *AscendDevice) ResourceReqs(pod *v1.Pod) []devices.ContainerDeviceRequest {
-	reqs := devices.ExtractResourceRequest(pod, dev.CommonWord(), dev.config.ResourceName, dev.config.ResourceMemoryName, "", "")
+	resourceCoreName := fmt.Sprintf("%s-core", dev.config.ResourceName)
+	reqs := devices.ExtractResourceRequest(pod, dev.CommonWord(), dev.config.ResourceName, dev.config.ResourceMemoryName, "", resourceCoreName)
 	for i := range reqs {
 		req := &reqs[i]
 		if req.Memreq == 0 && req.MemPercentagereq != 0 {
 			req.Memreq = int32(dev.DeviceInfo.Devmem * req.MemPercentagereq / 100)
 			klog.V(5).Infof("new memreq %d totalmem %d mempercentage %d", req.Memreq, dev.DeviceInfo.Devmem, req.MemPercentagereq)
 		}
-		if req.Memreq > 0 {
+		if req.Memreq > 0 && !isHAMiCoreMode(pod) {
 			m, _ := dev.trimMemory(int64(req.Memreq))
 			klog.V(5).Infof("raw mem %d, trimed mem %d", req.Memreq, m)
 			req.Memreq = int32(m)
@@ -606,11 +746,15 @@ func (ads *AscendDevices) CreateAnnotations(pod *v1.Pod, devList devices.PodSing
 	var rtInfo []RuntimeInfo
 	for _, dp := range devList {
 		for _, val := range dp {
-			_, temp := dev.trimMemory(int64(val.Usedmem))
-			rtInfo = append(rtInfo, RuntimeInfo{
-				UUID: val.UUID,
-				Temp: temp,
-			})
+			info := RuntimeInfo{UUID: val.UUID}
+			if isHAMiCoreMode(pod) {
+				info.Memory = int64(val.Usedmem)
+				info.Core = val.Usedcores
+			} else {
+				_, temp := dev.trimMemory(int64(val.Usedmem))
+				info.Temp = temp
+			}
+			rtInfo = append(rtInfo, info)
 		}
 	}
 	s, err := json.Marshal(rtInfo)
@@ -631,16 +775,37 @@ func (dev *AscendDevice) GetResourceNames() devices.ResourceNames {
 }
 
 func CalScore(schedulePolicy string, dev_usage *devices.DeviceUsage, dev_info *devices.DeviceInfo) float64 {
+	if dev_info.Devmem == 0 {
+		return 0
+	}
 	var score float64
 	switch schedulePolicy {
 	case binpackPolicy:
 		score = binpackMultiplier * (float64(dev_usage.Usedmem) / float64(dev_info.Devmem))
 	case spreadPolicy:
-		if dev_usage.Used == 1 {
+		if dev_usage.Used == 0 {
 			score = spreadMultiplier
 		}
 	default:
 		score = float64(0)
 	}
 	return score
+}
+
+func verifyReq(req devices.ContainerDeviceRequest, dev *AscendDevice) error {
+	trimMem, _ := dev.trimMemory(int64(req.Memreq))
+	if req.Nums > 1 {
+		if trimMem != dev.config.MemoryAllocatable {
+			klog.V(5).Infof("VNPU does not support using partial memory when specifying multiple devices, req_nums %d, req_memreq %d", req.Nums, req.Memreq)
+			return errors.Errorf("vNPU does not support partial memory allocation when requesting multiple devices")
+		}
+	}
+	return nil
+}
+
+func isHAMiCoreMode(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	return pod.Annotations[VNPUModeAnnotation] == VNPUModeHamiCore
 }

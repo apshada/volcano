@@ -19,6 +19,8 @@ package options
 import (
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -27,16 +29,20 @@ import (
 	componentbaseconfigvalidation "k8s.io/component-base/config/validation"
 
 	"volcano.sh/volcano/pkg/kube"
+	"volcano.sh/volcano/pkg/util"
 )
 
 const (
-	defaultSchedulerName   = "volcano"
-	defaultSchedulerPeriod = time.Second
-	defaultResyncPeriod    = 0
-	defaultQueue           = "default"
-	defaultListenAddress   = ":8080"
-	defaultHealthzAddress  = ":11251"
-	defaultPluginsDir      = ""
+	defaultSchedulerName                        = "volcano"
+	defaultShardName                            = "volcano"
+	defaultSchedulerPeriod                      = time.Second
+	defaultUnschedulableJobCacheMaxSkipDuration = 5 * time.Minute
+	defaultResyncPeriod                         = 0
+	defaultResourceSyncTimeout                  = 60 * time.Second
+	defaultQueue                                = "default"
+	defaultListenAddress                        = ":8080"
+	defaultHealthzAddress                       = ":11251"
+	defaultPluginsDir                           = ""
 
 	defaultQPS   = 2000.0
 	defaultBurst = 2000
@@ -47,6 +53,12 @@ const (
 	defaultPercentageOfNodesToFind    = 0
 	defaultLockObjectNamespace        = "volcano-system"
 	defaultNodeWorkers                = 20
+	defaultJobUpdaterWorkerNum        = 16
+	defaultTaskUpdaterWorkerNum       = 16
+)
+
+var (
+	once sync.Once
 )
 
 // ServerOption is the main context object for the controller manager.
@@ -62,6 +74,8 @@ type ServerOption struct {
 	SchedulerConf     string
 	SchedulePeriod    time.Duration
 	ResyncPeriod      time.Duration
+	// FeatureGates holds overrides to apply after cluster version discovery.
+	FeatureGates map[string]bool
 	// leaderElection defines the configuration of leader election.
 	LeaderElection config.LeaderElectionConfiguration
 	// Deprecated: use ResourceNamespace instead.
@@ -72,7 +86,9 @@ type ServerOption struct {
 	EnablePprof         bool
 	ListenAddress       string
 	EnablePriorityClass bool
-	EnableCSIStorage    bool
+	// EnableCSIStorage registers CSIDriver and CSIStorageCapacity informers on the scheduler cache.
+	// It does not change upstream VolumeBinding behavior (kube VolumeBinding uses the shared informer factory separately).
+	EnableCSIStorage bool
 	// vc-scheduler will load (not activate) custom plugins which are in this directory
 	PluginsDir    string
 	EnableHealthz bool
@@ -88,15 +104,37 @@ type ServerOption struct {
 	CacheDumpFileDir  string
 	EnableCacheDumper bool
 	NodeWorkerThreads uint32
+	// JobUpdaterWorkerNum is the number of workers updating jobs concurrently.
+	JobUpdaterWorkerNum int
+	// TaskUpdaterWorkerNum is the number of workers updating tasks concurrently for each job.
+	TaskUpdaterWorkerNum int
 
-	// IgnoredCSIProvisioners contains a list of provisioners, and pod request pvc with these provisioners will
-	// not be counted in pod pvc resource request and node.Allocatable, because the spec.drivers of csinode resource
-	// is always null, these provisioners usually are host path csi controllers like rancher.io/local-path and hostpath.csi.k8s.io.
+	// GateRemovalWorkerNum is the number of async workers for scheduling gate removal.
+	// Only used when SchedulingGatesQueueAdmission feature gate is enabled.
+	GateRemovalWorkerNum int
+
+	// IgnoredCSIProvisioners is deprecated and has no effect: the CSI attach limit is not accounted
+	// as a resource of the pod and the node anymore, but enforced by the NodeVolumeLimits predicate.
 	IgnoredCSIProvisioners []string
+
+	// timeout on waiting for handlers handle initial resource synchronization before starting scheduling, 0 will skip waiting
+	ResourceSyncTimeout time.Duration
+
+	// UnschedulableJobCacheMaxSkipDuration bounds how long a Job may remain
+	// cached without a matching wakeup event.
+	UnschedulableJobCacheMaxSkipDuration time.Duration
+	// UnschedulableJobCacheDebugMetrics enables per-Job cache metrics.
+	UnschedulableJobCacheDebugMetrics bool
 
 	// DisableDefaultSchedulerConfig indicates if the scheduler should fallback to default
 	// config if the current scheduler config is invalid
 	DisableDefaultSchedulerConfig bool
+
+	//enable scheduling with shard
+	ShardingMode string
+
+	//Shard name for this scheduler
+	ShardName string
 }
 
 // DecryptFunc is custom function to parse ca file
@@ -105,9 +143,28 @@ type DecryptFunc func(c *ServerOption) error
 // ServerOpts server options.
 var ServerOpts *ServerOption
 
+// GetJobUpdaterWorkerNum returns the configured job updater worker number.
+func GetJobUpdaterWorkerNum() int {
+	if ServerOpts == nil || ServerOpts.JobUpdaterWorkerNum <= 0 {
+		return defaultJobUpdaterWorkerNum
+	}
+	return ServerOpts.JobUpdaterWorkerNum
+}
+
+// GetTaskUpdaterWorkerNum returns the configured task updater worker number.
+func GetTaskUpdaterWorkerNum() int {
+	if ServerOpts == nil || ServerOpts.TaskUpdaterWorkerNum <= 0 {
+		return defaultTaskUpdaterWorkerNum
+	}
+	return ServerOpts.TaskUpdaterWorkerNum
+}
+
 // NewServerOption creates a new CMServer with a default config.
 func NewServerOption() *ServerOption {
-	return &ServerOption{}
+	return &ServerOption{
+		EnableCSIStorage:                     true,
+		UnschedulableJobCacheMaxSkipDuration: defaultUnschedulableJobCacheMaxSkipDuration,
+	}
 }
 
 // AddFlags adds flags for a specific CMServer to the specified FlagSet.
@@ -145,8 +202,8 @@ func (s *ServerOption) AddFlags(fs *pflag.FlagSet) {
 	fs.Int32Var(&s.PercentageOfNodesToFind, "percentage-nodes-to-find", defaultPercentageOfNodesToFind, "The percentage of nodes to find and score, if <=0 will be calculated based on the cluster size")
 
 	fs.StringVar(&s.PluginsDir, "plugins-dir", defaultPluginsDir, "vc-scheduler will load custom plugins which are in this directory")
-	fs.BoolVar(&s.EnableCSIStorage, "csi-storage", false,
-		"Enable tracking of available storage capacity that CSI drivers provide; it is false by default")
+	fs.BoolVar(&s.EnableCSIStorage, "csi-storage", true,
+		"When true (default), register CSIDriver and CSIStorageCapacity informers on the scheduler cache; set false to reduce API watches. Does not disable kube VolumeBinding capacity checks.")
 	fs.BoolVar(&s.EnableHealthz, "enable-healthz", false, "Enable the health check; it is false by default")
 	fs.BoolVar(&s.EnableMetrics, "enable-metrics", false, "Enable the metrics function; it is false by default")
 	fs.BoolVar(&s.EnablePprof, "enable-pprof", false, "Enable the pprof endpoint; it is false by default")
@@ -154,12 +211,32 @@ func (s *ServerOption) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&s.EnableCacheDumper, "cache-dumper", true, "Enable the cache dumper, it's true by default")
 	fs.StringVar(&s.CacheDumpFileDir, "cache-dump-dir", "/tmp", "The target dir where the json file put at when dump cache info to json file")
 	fs.Uint32Var(&s.NodeWorkerThreads, "node-worker-threads", defaultNodeWorkers, "The number of threads syncing node operations.")
-	fs.StringSliceVar(&s.IgnoredCSIProvisioners, "ignored-provisioners", nil, "The provisioners that will be ignored during pod pvc request computation and preemption.")
+	fs.IntVar(&s.JobUpdaterWorkerNum, "job-updater-worker-num", defaultJobUpdaterWorkerNum, "The number of workers updating jobs concurrently.")
+	fs.IntVar(&s.TaskUpdaterWorkerNum, "task-updater-worker-num", defaultTaskUpdaterWorkerNum, "The number of workers updating tasks concurrently for each job.")
+	fs.IntVar(&s.GateRemovalWorkerNum, "gate-removal-worker-num", 5, "The number of async workers for scheduling gate removal (used when SchedulingGatesQueueAdmission is enabled).")
+	fs.StringSliceVar(&s.IgnoredCSIProvisioners, "ignored-provisioners", nil, "Deprecated: this flag has no effect. CSI volume attach limits are enforced by the NodeVolumeLimits predicate.")
+	fs.MarkDeprecated("ignored-provisioners", "This flag has no effect anymore: the CSI volume limits are enforced by the NodeVolumeLimits predicate, which does not need provisioners to be ignored. It will be removed in a future release.")
+	fs.DurationVar(&s.ResourceSyncTimeout, "resource-sync-timeout", defaultResourceSyncTimeout, "timeout on waiting for handler handling initial resources synchronization before starting scheduler, default is 60s, 0 skip waiting")
+	fs.DurationVar(&s.UnschedulableJobCacheMaxSkipDuration, "unschedulable-job-cache-max-skip-duration", defaultUnschedulableJobCacheMaxSkipDuration,
+		"Maximum duration a Job may remain in the unschedulable-job cache without a matching event")
+	fs.BoolVar(&s.UnschedulableJobCacheDebugMetrics, "unschedulable-job-cache-debug-metrics", false,
+		"Enable per-Job unschedulable-job cache metrics for debugging")
 	fs.BoolVar(&s.DisableDefaultSchedulerConfig, "disable-default-scheduler-config", false, "The flag indicates whether the scheduler should avoid using the default configuration if the provided scheduler configuration is invalid.")
+	fs.StringVar(&s.ShardingMode, "scheduler-sharding-mode", util.NoneShardingMode, "The node sharding mode for scheduling, none(default)|hard|soft mode is supported")
+	fs.StringVar(&s.ShardName, "scheduler-sharding-name", defaultShardName, "The name of shard used for this scheduler")
 }
 
-// CheckOptionOrDie check leader election flag when LeaderElection is enabled.
+// CheckOptionOrDie validates scheduler options.
 func (s *ServerOption) CheckOptionOrDie() error {
+	if s.JobUpdaterWorkerNum <= 0 {
+		return fmt.Errorf("job-updater-worker-num must be greater than 0")
+	}
+	if s.TaskUpdaterWorkerNum <= 0 {
+		return fmt.Errorf("task-updater-worker-num must be greater than 0")
+	}
+	if strings.Contains(s.DefaultQueue, "/") {
+		return fmt.Errorf("default-queue must be a cluster Queue name, got %q", s.DefaultQueue)
+	}
 	return componentbaseconfigvalidation.ValidateLeaderElectionConfiguration(&s.LeaderElection, field.NewPath("leaderElection")).ToAggregate()
 }
 
@@ -206,8 +283,10 @@ func (s *ServerOption) ParseCAFiles(decryptFunc DecryptFunc) error {
 
 // Default new and registry a default one
 func Default() *ServerOption {
-	s := NewServerOption()
-	s.AddFlags(pflag.CommandLine)
-	s.RegisterOptions()
-	return s
+	once.Do(func() {
+		s := NewServerOption()
+		s.AddFlags(pflag.CommandLine)
+		s.RegisterOptions()
+	})
+	return ServerOpts
 }

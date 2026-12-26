@@ -34,13 +34,24 @@ func init() {
 }
 
 func (f MIGFactory) TryAddPod(gd *GPUDevice, mem uint, core uint) (bool, string) {
-	found, dev, usedMem := findMatch(gd.UUID, mem, gd.MigUsage, gd.MigTemplate)
+	requestMemory := mem
+	memoryFactor := getConfig().GPUMemoryFactor
+	if memoryFactor > 1 {
+		requestMemory = requestMemory * memoryFactor
+		klog.V(5).Infof("rawRequestMemory: %d, realRequestMemory: %d, memoryFactor: %d", mem, requestMemory, memoryFactor)
+	}
+	found, dev, usedMem := findMatch(gd.UUID, requestMemory, gd.MigUsage, gd.MigTemplate)
 	if !found {
 		return false, ""
 	}
+	realMem := usedMem
+	if memoryFactor > 1 {
+		realMem = usedMem / memoryFactor
+		klog.V(5).Infof("rawUsedMemory: %d, realUsedMemory: %d, memoryFactor: %d", usedMem, realMem, memoryFactor)
+	}
 
 	gd.UsedNum++
-	gd.UsedMem += usedMem
+	gd.UsedMem += realMem
 	gd.UsedCore += core
 	return true, dev
 }
@@ -62,14 +73,20 @@ func (f MIGFactory) AddPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 		return nil
 	}
 	usedMem := addMigUsed(gd, group, index)
+	realMem := usedMem
+	memoryFactor := getConfig().GPUMemoryFactor
+	if memoryFactor > 1 {
+		realMem = usedMem / memoryFactor
+		klog.V(5).Infof("rawUsedMemory: %d, realUsedMemory: %d, memoryFactor: %d", usedMem, realMem, memoryFactor)
+	}
 	gd.UsedNum++
-	gd.UsedMem += usedMem
+	gd.UsedMem += realMem
 	gd.UsedCore += core
 
-	gd.PodMap[podUID].UsedMem += usedMem
+	gd.PodMap[podUID].UsedMem += realMem
 	gd.PodMap[podUID].UsedCore += core
 
-	klog.V(4).Infoln("add Pod: ", podUID, usedMem, gd.PodMap[podUID].UsedMem, gd.PodMap[podUID].UsedCore)
+	klog.V(4).Infoln("add Pod: ", podUID, realMem, gd.PodMap[podUID].UsedMem, gd.PodMap[podUID].UsedCore)
 	return nil
 }
 
@@ -85,14 +102,18 @@ func (f MIGFactory) SubPod(gd *GPUDevice, mem uint, core uint, podUID string, de
 	}
 
 	usedMem := subMigUsed(gd, groupName, index)
+	realMem := usedMem
+	memoryFactor := getConfig().GPUMemoryFactor
+	if memoryFactor > 1 {
+		realMem = usedMem / memoryFactor
+		klog.V(5).Infof("rawUsedMemory: %d, realUsedMemory: %d, memoryFactor: %d", usedMem, realMem, memoryFactor)
+	}
 	gd.UsedNum--
-	gd.UsedMem -= mem
+	gd.UsedMem -= realMem
 	gd.UsedCore -= core
 
-	gd.PodMap[podUID].UsedMem -= usedMem
-	gd.PodMap[podUID].UsedCore -= core
-
-	klog.V(4).Infoln("sub Pod: ", podUID, usedMem, gd.PodMap[podUID].UsedMem, gd.PodMap[podUID].UsedCore)
+	klog.V(4).Infoln("sub Pod: ", podUID, realMem)
+	delete(gd.PodMap, podUID)
 	return nil
 }
 
@@ -165,20 +186,22 @@ func pickFromGroup(group config.Geometry, usage config.MIGS, requestMemory uint)
 	})
 
 	for _, inst := range instances {
-		if len(usage) == 0 && inst.Instance.Memory >= requestMemory {
-			position := getPosition(group, inst.Instance.Count, []int{}, inst.Index)
-			klog.V(4).Infoln("pick mig group with no used group: ", inst.Index, inst.Instance.Memory, group.Group)
-			return true, position, inst.Instance.Memory
+		if inst.Instance.Memory < requestMemory {
+			continue
 		}
+		// The usage list holds only the profiles in use; a profile without
+		// an entry has all of its instances free.
+		var usedIndex []int
 		for _, usedInst := range usage {
 			if usedInst.Name == inst.Instance.Name {
-				available := inst.Instance.Count - len(usedInst.UsedIndex)
-				if available > 0 && inst.Instance.Memory >= requestMemory {
-					position := getPosition(group, inst.Instance.Count, usedInst.UsedIndex, inst.Index)
-					klog.V(4).Infoln("pick mig group with used group: ", usedInst.Name, inst.Instance.Name, position)
-					return true, position, inst.Instance.Memory
-				}
+				usedIndex = usedInst.UsedIndex
+				break
 			}
+		}
+		if inst.Instance.Count-len(usedIndex) > 0 {
+			position := getPosition(group, inst.Instance.Count, usedIndex, inst.Index)
+			klog.V(4).Infoln("pick mig instance: ", inst.Instance.Name, position, group.Group)
+			return true, position, inst.Instance.Memory
 		}
 	}
 	klog.V(2).Infoln("pick mig group but no suitalbe")

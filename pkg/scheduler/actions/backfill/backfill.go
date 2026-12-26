@@ -31,6 +31,8 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/resourcefit"
+	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
 )
 
@@ -79,18 +81,39 @@ func (backfill *Action) Execute(ssn *framework.Session) {
 			continue
 		}
 
-		predicateNodes, fitErrors := ph.PredicateNodes(task, ssn.NodeList, predicateFunc, backfill.enablePredicateErrorCache)
+		predicateNodes, fitErrors := ph.PredicateNodes(task, ssn.NodeList, predicateFunc, backfill.enablePredicateErrorCache, ssn.NodesInShard)
 		if len(predicateNodes) == 0 {
 			job.NodesFitErrors[task.UID] = fitErrors
+			if fitErrors != nil && ssn.RejectionTrackingEnabled() {
+				for plugin := range fitErrors.UnschedulablePlugins() {
+					if plugin == resourcefit.ProviderName {
+						if keys, complete := resourcefit.RejectionKeys(task, fitErrors, ssn.Nodes); complete {
+							ssn.AddRejectionWithKeys(job.UID, plugin, unschedulable.RejectionPredicate, keys, task.UID)
+							continue
+						}
+					}
+					ssn.AddRejection(job.UID, plugin, unschedulable.RejectionPredicate, task.UID)
+				}
+			}
 			continue
 		}
 
 		node := predicateNodes[0]
 		if len(predicateNodes) > 1 {
-			nodeScores := util.PrioritizeNodes(task, predicateNodes, ssn.BatchNodeOrderFn, ssn.NodeOrderMapFn, ssn.NodeOrderReduceFn)
-			node = ssn.BestNodeFn(task, nodeScores)
+			candidateNodes := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
+			for _, nodes := range candidateNodes {
+				nodeScores := util.PrioritizeNodes(task, nodes, ssn.BatchNodeOrderFn, ssn.NodeOrderMapFn, ssn.NodeOrderReduceFn)
+				node = ssn.BestNodeFn(task, nodeScores)
+				if node == nil {
+					node, _ = util.SelectBestNodeAndScore(nodeScores)
+				}
+				if node != nil {
+					break
+				}
+			}
 			if node == nil {
-				node, _ = util.SelectBestNodeAndScore(nodeScores)
+				klog.V(3).Infof("No best node for task <%v/%v>, skip it in backfill", task.Namespace, task.Name)
+				continue
 			}
 		}
 
@@ -126,17 +149,30 @@ func (backfill *Action) pickUpPendingTasks(ssn *framework.Session) []*api.TaskIn
 			continue
 		}
 
+		if job.Skip.Allocate {
+			metrics.RegisterUnschedulableJobCacheSkip(job.Namespace, job.Name, backfill.Name())
+			klog.V(4).Infof("Job <%s/%s> Queue <%s> skip backfill, reason: suppressed by unschedulable-job cache",
+				job.Namespace, job.Name, job.Queue)
+			continue
+		}
+
 		queue, found := ssn.Queues[job.Queue]
 		if !found {
 			continue
 		}
 
 		for _, task := range job.TaskStatusIndex[api.Pending] {
-			if !task.BestEffort {
+			// Backfill handles only tasks without scheduling requests.
+			// DRA-only Pods may have BestEffort QoS, but still need allocate and gang checks.
+			if task.HasSchedulingResourceRequests() {
 				continue
 			}
 
 			if task.SchGated {
+				continue
+			}
+
+			if job.Skip.SkipTask(task.UID) {
 				continue
 			}
 
@@ -147,7 +183,9 @@ func (backfill *Action) pickUpPendingTasks(ssn *framework.Session) []*api.TaskIn
 		}
 
 		for _, task := range job.TaskStatusIndex[api.Pipelined] {
-			if !task.BestEffort {
+			// Backfill handles only tasks without scheduling requests.
+			// DRA-only Pods may have BestEffort QoS, but still need allocate and gang checks.
+			if task.HasSchedulingResourceRequests() {
 				continue
 			}
 

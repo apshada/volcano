@@ -46,14 +46,7 @@ const (
 type podRequest struct {
 	podName      string
 	podNamespace string
-}
-
-type metadataForMergePatch struct {
-	Metadata annotationForMergePatch `json:"metadata"`
-}
-
-type annotationForMergePatch struct {
-	Annotations map[string]string `json:"annotations"`
+	podUID       types.UID
 }
 
 func (pg *pgcontroller) addPod(obj interface{}) {
@@ -66,6 +59,7 @@ func (pg *pgcontroller) addPod(obj interface{}) {
 	req := podRequest{
 		podName:      pod.Name,
 		podNamespace: pod.Namespace,
+		podUID:       pod.UID,
 	}
 
 	pg.queue.Add(req)
@@ -100,7 +94,7 @@ func (pg *pgcontroller) addReplicaSet(obj interface{}) {
 		}
 		if podList != nil && len(podList.Items) > 0 {
 			pod := podList.Items[0]
-			klog.V(4).Infof("Try to create podgroup for pod %s", klog.KObj(&pod))
+			klog.V(4).Infof("Try to create or update podgroup for pod %s", klog.KObj(&pod))
 			if !slices.Contains(pg.schedulerNames, pod.Spec.SchedulerName) {
 				klog.V(4).Infof("Pod %s field SchedulerName is not matched", klog.KObj(&pod))
 				return
@@ -187,19 +181,17 @@ func (pg *pgcontroller) updateStatefulSet(oldObj, newObj interface{}) {
 }
 
 func (pg *pgcontroller) updatePodAnnotations(pod *v1.Pod, pgName string) error {
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
 	if pod.Annotations[scheduling.KubeGroupNameAnnotationKey] == "" {
-		patch := metadataForMergePatch{
-			Metadata: annotationForMergePatch{
-				Annotations: map[string]string{
+		patch := map[string]any{
+			"metadata": map[string]any{
+				"uid": pod.UID,
+				"annotations": map[string]string{
 					scheduling.KubeGroupNameAnnotationKey: pgName,
 				},
 			},
 		}
 
-		patchBytes, err := json.Marshal(&patch)
+		patchBytes, err := json.Marshal(patch)
 		if err != nil {
 			klog.Errorf("Failed to json.Marshal pod annotation: %v", err)
 			return err
@@ -209,6 +201,7 @@ func (pg *pgcontroller) updatePodAnnotations(pod *v1.Pod, pgName string) error {
 			klog.Errorf("Failed to update pod <%s/%s>: %v", pod.Namespace, pod.Name, err)
 			return err
 		}
+		klog.V(4).Infof("Bound Pod <%s/%s> to PodGroup <%s/%s>", pod.Namespace, pod.Name, pod.Namespace, pgName)
 	} else {
 		if pod.Annotations[scheduling.KubeGroupNameAnnotationKey] != pgName {
 			klog.Errorf("normal pod %s/%s annotations %s value is not %s, but %s", pod.Namespace, pod.Name,
@@ -361,6 +354,7 @@ func (pg *pgcontroller) createOrUpdateNormalPodPG(pod *v1.Pod) error {
 				klog.Errorf("Failed to update PodGroup <%s/%s>: %v", pod.Namespace, pgName, err)
 				return err
 			}
+			klog.V(4).Infof("PodGroup <%s/%s> updated for Pod <%s/%s>", pod.Namespace, pgName, pod.Namespace, pod.Name)
 		}
 	}
 

@@ -28,7 +28,7 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
-	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/hami"
+	"volcano.sh/volcano/pkg/scheduler/api/devices"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/ascend/mindcluster/ascend310p/vnpu"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/config"
 	"volcano.sh/volcano/pkg/scheduler/api/devices/nvidia/gpushare"
@@ -57,21 +57,36 @@ const (
 	KnownGeometriesCMNamespace = "deviceshare.KnownGeometriesCMNamespace"
 )
 
-var (
-	once sync.Once
-)
-
 type deviceSharePlugin struct {
 	// Arguments given for the plugin
 	pluginArguments framework.Arguments
 	schedulePolicy  string
 	scheduleWeight  int
+	// lock protects persistedGPUs and persistedPodRules from concurrent access
+	// across scheduling sessions and Allocate calls.
+	lock sync.RWMutex
+	// persistedGPUs survives across scheduling sessions. Maps
+	// nodeName → namespace/name → set of GPU indices allocated to that pod.
+	// Updated by Allocate, pruned by OnSessionOpen.
+	persistedGPUs map[string]map[string]map[int]struct{}
+	// persistedPodRules maps nodeName → namespace/name → set of rule indices.
+	persistedPodRules map[string]map[string]map[int]struct{}
 }
+
+var _ framework.PluginInitializer = (*deviceSharePlugin)(nil)
 
 // New return priority plugin
 func New(arguments framework.Arguments) framework.Plugin {
-	dsp := &deviceSharePlugin{pluginArguments: arguments, schedulePolicy: "", scheduleWeight: 0}
-	enablePredicate(dsp)
+	dsp := &deviceSharePlugin{
+		pluginArguments:   arguments,
+		schedulePolicy:    "",
+		scheduleWeight:    0,
+		persistedGPUs:     make(map[string]map[string]map[int]struct{}),
+		persistedPodRules: make(map[string]map[string]map[int]struct{}),
+	}
+	arguments.GetString(&dsp.schedulePolicy, SchedulePolicyArgument)
+	arguments.GetInt(&dsp.scheduleWeight, ScheduleWeight)
+
 	return dsp
 }
 
@@ -79,30 +94,35 @@ func (dp *deviceSharePlugin) Name() string {
 	return PluginName
 }
 
-func enablePredicate(dsp *deviceSharePlugin) {
-	// Checks whether predicate.GPUSharingEnable is provided or not, if given, modifies the value in predicateEnable struct.
-	nodeLockEnable := false
-	args := dsp.pluginArguments
-	args.GetBool(&gpushare.GpuSharingEnable, GPUSharingPredicate)
-	args.GetBool(&gpushare.GpuNumberEnable, GPUNumberPredicate)
-	args.GetBool(&nodeLockEnable, NodeLockEnable)
-	args.GetBool(&vgpu.VGPUEnable, VGPUEnable)
-	args.GetBool(&vnpu.AscendMindClusterVNPUEnable, AscendMindClusterVNPU)
-	args.GetBool(&hami.AscendHAMiVNPUEnable, AscendHAMiVNPUEnable)
+// BeforeCacheStart initializes process-wide device flags and registration before
+// the scheduler cache starts.
+func (dp *deviceSharePlugin) BeforeCacheStart() error {
+	return enablePredicate(dp)
+}
 
-	gpushare.NodeLockEnable = nodeLockEnable
-	vgpu.NodeLockEnable = nodeLockEnable
-	hami.NodeLockEnable = nodeLockEnable
+func enablePredicate(dsp *deviceSharePlugin) error {
+	// Checks whether predicate.GPUSharingEnable is provided or not, if given, modifies the value in predicateEnable struct.
+	args := dsp.pluginArguments
+	var flags devices.DeviceFlags
+	args.GetBool(&flags.GPUSharingEnable, GPUSharingPredicate)
+	args.GetBool(&flags.GPUNumberEnable, GPUNumberPredicate)
+	args.GetBool(&flags.NodeLockEnable, NodeLockEnable)
+	args.GetBool(&flags.VGPUEnable, VGPUEnable)
+	args.GetBool(&flags.AscendMindClusterVNPUEnable, AscendMindClusterVNPU)
+	args.GetBool(&flags.AscendHAMiVNPUEnable, AscendHAMiVNPUEnable)
+
+	if flags.GPUSharingEnable && flags.GPUNumberEnable {
+		return fmt.Errorf("can not define true in both gpu sharing and gpu number")
+	}
+	if (flags.GPUSharingEnable || flags.GPUNumberEnable) && flags.VGPUEnable {
+		return fmt.Errorf("gpu-share and vgpu can't be used together")
+	}
+
+	devices.SetDeviceFlags(flags)
 
 	args.GetString(&dsp.schedulePolicy, SchedulePolicyArgument)
 	args.GetInt(&dsp.scheduleWeight, ScheduleWeight)
-
-	if gpushare.GpuSharingEnable && gpushare.GpuNumberEnable {
-		klog.Fatal("can not define true in both gpu sharing and gpu number")
-	}
-	if (gpushare.GpuSharingEnable || gpushare.GpuNumberEnable) && vgpu.VGPUEnable {
-		klog.Fatal("gpu-share and vgpu can't be used together")
-	}
+	vgpu.SchedulePolicy = dsp.schedulePolicy
 
 	knownGeometriesCMName := "volcano-vgpu-device-config"
 	args.GetString(&knownGeometriesCMName, KnownGeometriesCMName)
@@ -110,26 +130,30 @@ func enablePredicate(dsp *deviceSharePlugin) {
 	args.GetString(&knownGeometriesCMNamespace, KnownGeometriesCMNamespace)
 	config.InitDevicesConfig(knownGeometriesCMName, knownGeometriesCMNamespace)
 	registerDevices()
+
+	return nil
 }
 
 func registerDevices() {
-	once.Do(func() {
-		if gpushare.GpuSharingEnable || gpushare.GpuNumberEnable {
-			api.RegisterDevice(gpushare.DeviceName)
-		}
-		if vgpu.VGPUEnable {
-			api.RegisterDevice(vgpu.DeviceName)
-		}
-		if vnpu.AscendMindClusterVNPUEnable {
-			api.RegisterDevice(vnpu.DeviceName)
-		}
-		if hami.AscendHAMiVNPUEnable {
-			for _, vnpu := range config.GetConfig().VNPUs {
+	flags := devices.GetDeviceFlags()
+	if flags.GPUSharingEnable || flags.GPUNumberEnable {
+		api.RegisterDevice(gpushare.DeviceName)
+	}
+	if flags.VGPUEnable {
+		api.RegisterDevice(vgpu.DeviceName)
+	}
+	if flags.AscendMindClusterVNPUEnable {
+		api.RegisterDevice(vnpu.DeviceName)
+	}
+	if flags.AscendHAMiVNPUEnable {
+		cfg := config.GetConfig()
+		if cfg != nil {
+			for _, vnpu := range cfg.VNPUConfigs() {
 				klog.V(3).Infof("register device %s", vnpu.CommonWord)
 				api.RegisterDevice(vnpu.CommonWord)
 			}
 		}
-	})
+	}
 }
 
 func createStatus(code int, reason string) *api.Status {
@@ -194,7 +218,7 @@ func initializeDevicesWithSession(ssn *framework.Session) {
 func initializeDevice(device api.Devices, ssn *framework.Session, nodeInfo *api.NodeInfo) error {
 	switch d := device.(type) {
 	case *vnpu.NPUDevices:
-		if vnpu.AscendMindClusterVNPUEnable {
+		if devices.GetDeviceFlags().AscendMindClusterVNPUEnable {
 			klog.V(3).Infof("initialize ascend310p device.")
 			return vnpu310p.InitVNPUDevice(d, ssn, nodeInfo)
 		}
@@ -203,6 +227,15 @@ func initializeDevice(device api.Devices, ssn *framework.Session, nodeInfo *api.
 }
 
 func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
+	if err := enablePredicate(dp); err != nil {
+		klog.Errorf("Failed to apply deviceshare arguments: %v", err)
+	}
+
+	// Wrap GPU devices with exclusivity-aware wrappers if rules are configured.
+	// This must happen before initializeDevicesWithSession and predicate registration
+	// so that the wrapped devices are used throughout the scheduling cycle.
+	dp.wrapGPUDevicesForExclusivity(ssn)
+
 	// initialize devices which needs ssn as input
 	initializeDevicesWithSession(ssn)
 
@@ -252,7 +285,7 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 				return 0, status.AsError()
 			}
 
-			// TODO: we should use a seperate plugin for devices, and seperate them from predicates and nodeOrder plugin.
+			// TODO: we should use a separate plugin for devices, and separate them from predicates and nodeOrder plugin.
 			nodeScore = float64(score) * float64(dp.scheduleWeight)
 			klog.V(5).Infof("Node: %s, task<%s/%s> Device Score weight %d, score: %f", node.Name, task.Namespace, task.Name, dp.scheduleWeight, nodeScore)
 		}
@@ -276,10 +309,11 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 					if ok {
 						if deviceInterface, isDeviceInterface := device.(api.Devices); isDeviceInterface {
 							if reflect.ValueOf(deviceInterface).IsNil() {
-								if deviceInterface == nil || deviceInterface.HasDeviceRequest(task.Pod) {
-									return nil, fmt.Errorf("node not initialized with device %s", deviceType)
-								}
-								klog.V(4).Infof("pod %s/%s did not request device %s on %s, skipping it", task.Pod.Namespace, task.Pod.Name, deviceType, nodes[0].Name)
+								klog.V(4).Infof("device %s is null on node %s, skipping", deviceType, node.Name)
+								continue
+							}
+							if !deviceInterface.HasDeviceRequest(task.Pod) {
+								klog.V(4).Infof("pod %s/%s did not request device %s on %s, skipping it", task.Pod.Namespace, task.Pod.Name, deviceType, node.Name)
 								continue
 							}
 							allDevices = append(allDevices, deviceInterface)

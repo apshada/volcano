@@ -1,11 +1,9 @@
 name: Vcctl Test
 
 on:
-  push:
-    branches:
-      - master
-    tags:
-  pull_request:
+  workflow_call:
+
+permissions: read-all
 
 jobs:
   e2e_vcctl:
@@ -14,7 +12,7 @@ jobs:
     timeout-minutes: 50
     steps:
       - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: false
           android: true
@@ -25,36 +23,40 @@ jobs:
           swap-storage: true
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: 1.24.x
+          go-version: 1.26.x
 
-      - name: Install musl
-        run: |
-          wget http://musl.libc.org/releases/musl-1.2.1.tar.gz
-          tar -xf musl-1.2.1.tar.gz && cd musl-1.2.1
-          ./configure
-          make && sudo make install
       - name: Checkout code
-        uses: actions/checkout@v3
-      - uses: actions/cache@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/go/pkg/mod
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
 
       - name: Install dependences
         run: |
-          GO111MODULE="on" go install sigs.k8s.io/kind@v0.30.0
-          curl -LO https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl && sudo install kubectl /usr/local/bin/kubectl
+          GO111MODULE="on" go install sigs.k8s.io/kind@v0.33.0
+          curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl && sudo install kubectl /usr/local/bin/kubectl
+
+      - name: Download Images
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: volcano-images
+          path: _output/images
+
+      - name: Load Images
+        run: |
+          make load-images
 
       - name: Run E2E Tests
         run: |
           export ARTIFACTS_PATH=${{ github.workspace }}/e2e-vcctl-logs
-          make e2e-test-vcctl CC=/usr/local/musl/bin/musl-gcc
+          make e2e-test-vcctl FORCE_REBUILD=false
 
       - name: Upload e2e vcctl logs
         if: '!success()'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: volcano_e2e_vcctl_logs
           path: ${{ github.workspace }}/e2e-vcctl-logs

@@ -11,6 +11,8 @@ approvers:
   - wangyang0616
   - kingeasternsun
   - JesseStutler
+  - hajnalmt
+  - devzizu
 reviewers:
   - k82cn
   - animeshsingh
@@ -25,3 +27,6 @@ reviewers:
   - hwdef
   - JesseStutler
   - wangyang0616
+  - hajnalmt
+  - dafu-wu
+  - devzizu

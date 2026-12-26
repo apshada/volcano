@@ -23,19 +23,59 @@ package cache
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	kubetesting "k8s.io/client-go/testing"
+	kcache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
-
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	vcv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
+	vcclient "volcano.sh/apis/pkg/client/clientset/versioned"
+	vcclientfake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
+	"volcano.sh/volcano/pkg/features"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/util"
+	schedulercache "volcano.sh/volcano/pkg/schedulercommon/cache"
 )
+
+// addDRAResource returns at once even at the maximum count and scales the capacity
+// exactly, without relying on the caller to bound count.
+func TestAddDRAResource_constantTimeForHugeCount(t *testing.T) {
+	const dc = "gpu.example.com"
+	m := make(map[string]*api.DRAResource)
+	capacity := map[string]resource.Quantity{"memory": resource.MustParse("2Gi")}
+
+	done := make(chan struct{})
+	go func() {
+		addDRAResource(m, dc, math.MaxInt64, capacity)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("addDRAResource did not return within 5s for count=MaxInt64")
+	}
+
+	// 2Gi * MaxInt64 = 19807040628566084396238503936, the exact scaled total.
+	got := m[dc].Capacity["memory"]
+	if want := resource.MustParse("19807040628566084396238503936"); got.Cmp(want) != 0 {
+		t.Fatalf("capacity = %s for count=MaxInt64; want exact %s", got.AsDec().String(), want.AsDec().String())
+	}
+}
 
 func buildNode(name string, alloc v1.ResourceList) *v1.Node {
 	return &v1.Node{
@@ -163,6 +203,94 @@ func TestSchedulerCache_Bind_NodeWithSufficientResources(t *testing.T) {
 	err := cache.AddBindTask(bindContext)
 	if err != nil {
 		t.Errorf("failed to bind pod to node: %v", err)
+	}
+}
+
+// A reservation in the bind context is recorded by AddBindTask before the bind is queued.
+func TestAddBindTask_ReservesNumaResources(t *testing.T) {
+	owner := buildOwnerReference("j1")
+
+	sc := &SchedulerCache{
+		Jobs:            make(map[api.JobID]*api.JobInfo),
+		Nodes:           make(map[string]*api.NodeInfo),
+		BindFlowChannel: make(chan *BindContext, 5000),
+	}
+
+	pod := buildPod("c1", "p1", "", v1.PodPending, api.BuildResourceList("1000m", "1G"),
+		[]metav1.OwnerReference{owner}, make(map[string]string))
+	node := buildNode("n1", api.BuildResourceList("2000m", "10G", []api.ScalarResource{{Name: "pods", Value: "10"}}...))
+	sc.AddOrUpdateNode(node)
+
+	task := api.NewTaskInfo(pod)
+	task.Job = "j1"
+	require.NoError(t, sc.addTask(task))
+	task.NodeName = "n1"
+
+	bindContext := &BindContext{
+		TaskInfo: task,
+		Extensions: map[string]BindContextExtension{
+			"numa-aware": fakeNumaReservation{resSets: resSets("0-1")},
+		},
+	}
+	require.NoError(t, sc.AddBindTask(bindContext))
+
+	podMeta := api.PodMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+	resSets, ok := sc.Nodes["n1"].UnassignedNumaPods[podMeta]
+	require.True(t, ok, "reservation should be written before the bind is queued")
+	assert.True(t, resSets["cpu"].Equals(mustParseCPUSet("0-1")))
+	assert.True(t, sc.nodesWithUnassignedNumaPods.Has("n1"), "node must be added to the cleanup index")
+}
+
+func TestDefaultBinderBindUsesTaskPodAnnotations(t *testing.T) {
+	pod := buildPod("default", "worker-0", "", v1.PodPending, nil, nil, nil)
+	pod.Annotations = map[string]string{"keep": "pod"}
+	task := api.NewTaskInfo(pod)
+	task.NodeName = "node-a"
+	task.MergePodAnnotations(map[string]string{
+		"keep":                  "task",
+		"volcano.sh/vgpu-node":  "node-a",
+		"volcano.sh/vgpu-ids":   "GPU-aaaa",
+		"volcano.sh/bind-phase": "allocating",
+	})
+
+	kubeClient := kubefake.NewSimpleClientset(pod)
+	binder := NewDefaultBinder(kubeClient, record.NewFakeRecorder(10))
+
+	errMsg := binder.Bind(kubeClient, []*api.TaskInfo{task})
+	if len(errMsg) > 0 {
+		t.Fatalf("Bind returned errors: %v", errMsg)
+	}
+
+	var binding *v1.Binding
+	for _, action := range kubeClient.Actions() {
+		if action.GetVerb() != "create" || action.GetSubresource() != "binding" {
+			continue
+		}
+		createAction, ok := action.(kubetesting.CreateAction)
+		if !ok {
+			t.Fatalf("expected create binding action, got %T", action)
+		}
+		var okBinding bool
+		binding, okBinding = createAction.GetObject().(*v1.Binding)
+		if !okBinding {
+			t.Fatalf("expected Binding object, got %T", createAction.GetObject())
+		}
+		break
+	}
+	if binding == nil {
+		t.Fatalf("expected binder to create a Pod binding")
+	}
+	if binding.Target.Name != "node-a" {
+		t.Fatalf("expected binding target node-a, got %q", binding.Target.Name)
+	}
+	if binding.Annotations["keep"] != "task" {
+		t.Fatalf("expected binding annotations to overwrite existing annotations, got %q", binding.Annotations["keep"])
+	}
+	if binding.Annotations["volcano.sh/vgpu-node"] != "node-a" {
+		t.Fatalf("expected vgpu annotation on binding, got %q", binding.Annotations["volcano.sh/vgpu-node"])
+	}
+	if binding.Annotations["volcano.sh/bind-phase"] != "allocating" {
+		t.Fatalf("expected bind phase annotation on binding, got %q", binding.Annotations["volcano.sh/bind-phase"])
 	}
 }
 
@@ -426,4 +554,640 @@ func (m *mockPreBinder) PreBind(ctx context.Context, bindCtx *BindContext) error
 
 func (m *mockPreBinder) PreBindRollBack(ctx context.Context, bindCtx *BindContext) {
 	// do nothing
+}
+
+func TestNewDefaultAndRootQueue(t *testing.T) {
+	rootQueue := "root"
+	defaultQueue := "default"
+
+	tests := []struct {
+		name             string
+		vcClient         vcclient.Interface
+		concurrentNumber int
+	}{
+		{
+			name:             "successfully create the both queues",
+			vcClient:         vcclientfake.NewSimpleClientset(),
+			concurrentNumber: 2,
+		}, {
+			name:             "successfully create the default queue, skip the root queue",
+			vcClient:         vcclientfake.NewSimpleClientset(&vcv1beta1.Queue{ObjectMeta: metav1.ObjectMeta{Name: rootQueue}}),
+			concurrentNumber: 2,
+		}, {
+			name:             "successfully create the root queue, skip the default queue",
+			vcClient:         vcclientfake.NewSimpleClientset(&vcv1beta1.Queue{ObjectMeta: metav1.ObjectMeta{Name: defaultQueue}}),
+			concurrentNumber: 2,
+		}, {
+			name: "skip the both queues",
+			vcClient: vcclientfake.NewSimpleClientset(&vcv1beta1.Queue{ObjectMeta: metav1.ObjectMeta{Name: rootQueue}},
+				&vcv1beta1.Queue{ObjectMeta: metav1.ObjectMeta{Name: defaultQueue}}),
+			concurrentNumber: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			wg.Add(tt.concurrentNumber)
+			for i := 0; i < tt.concurrentNumber; i++ {
+				go func() {
+					defer wg.Done()
+					newDefaultAndRootQueue(tt.vcClient, defaultQueue)
+				}()
+			}
+			wg.Wait()
+			_, rootErr := tt.vcClient.SchedulingV1beta1().Queues().Get(context.TODO(), rootQueue, metav1.GetOptions{})
+			assert.NoError(t, rootErr)
+			_, defaultErr := tt.vcClient.SchedulingV1beta1().Queues().Get(context.TODO(), defaultQueue, metav1.GetOptions{})
+			assert.NoError(t, defaultErr)
+		})
+	}
+}
+
+func TestNewDefaultAndRootQueueInitializesNamespaceQueueAuthorization(t *testing.T) {
+	tests := []struct {
+		name             string
+		namespaceQueue   bool
+		initialQueueSpec *vcv1beta1.QueueSpec
+		wantAllowed      []string
+	}{
+		{
+			name:           "new default queue with NamespaceQueue enabled",
+			namespaceQueue: true,
+			wantAllowed:    []string{"*"},
+		},
+		{
+			name:           "new default queue with NamespaceQueue disabled",
+			namespaceQueue: false,
+		},
+		{
+			name:           "existing default queue with explicit allowedNamespaces is preserved",
+			namespaceQueue: true,
+			initialQueueSpec: &vcv1beta1.QueueSpec{
+				AllowedNamespaces: []string{"team-a"},
+			},
+			wantAllowed: []string{"team-a"},
+		},
+		{
+			name:           "existing default queue with explicit empty allowedNamespaces is preserved",
+			namespaceQueue: true,
+			initialQueueSpec: &vcv1beta1.QueueSpec{
+				AllowedNamespaces: []string{},
+			},
+			wantAllowed: []string{},
+		},
+		{
+			name:             "existing default queue without allowedNamespaces is upgraded",
+			namespaceQueue:   true,
+			initialQueueSpec: &vcv1beta1.QueueSpec{},
+			wantAllowed:      []string{"*"},
+		},
+		{
+			name:             "existing default queue is untouched with NamespaceQueue disabled",
+			namespaceQueue:   false,
+			initialQueueSpec: &vcv1beta1.QueueSpec{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NamespaceQueue, tt.namespaceQueue)
+
+			var objects []runtime.Object
+			if tt.initialQueueSpec != nil {
+				objects = append(objects, &vcv1beta1.Queue{
+					ObjectMeta: metav1.ObjectMeta{Name: "default"},
+					Spec:       *tt.initialQueueSpec,
+				})
+			}
+			client := vcclientfake.NewSimpleClientset(objects...)
+			newDefaultAndRootQueue(client, "default")
+
+			queue, err := client.SchedulingV1beta1().Queues().Get(context.TODO(), "default", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to get default queue: %v", err)
+			}
+			assert.Equal(t, tt.wantAllowed, queue.Spec.AllowedNamespaces)
+		})
+	}
+}
+
+// mockHandlerRegistration is a mock implementation of cache.ResourceEventHandlerRegistration
+type mockHandlerRegistration struct {
+	synced bool
+}
+
+func (m *mockHandlerRegistration) HasSynced() bool {
+	return m.synced
+}
+
+func (m *mockHandlerRegistration) HasSyncedChecker() kcache.DoneChecker {
+	ch := make(chan struct{})
+	if m.synced {
+		close(ch)
+	}
+	return &mockHandlerDoneChecker{name: "mockHandlerRegistration", ch: ch}
+}
+
+type mockHandlerDoneChecker struct {
+	name string
+	ch   chan struct{}
+}
+
+func (m *mockHandlerDoneChecker) Name() string {
+	return m.name
+}
+
+func (m *mockHandlerDoneChecker) Done() <-chan struct{} {
+	return m.ch
+}
+
+// TestWaitForHandlerSync_AllHandlersSynced verifies that WaitForHandlerSync returns quickly
+// when all registered handlers have already synced.
+func TestWaitForHandlerSync_AllHandlersSynced(t *testing.T) {
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"handler1": &mockHandlerRegistration{synced: true},
+			"handler2": &mockHandlerRegistration{synced: true},
+		},
+		resourceSyncTimeout: 5 * time.Second,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, time.Second, "WaitForHandlerSync should return quickly when all handlers are synced")
+}
+
+// TestWaitForHandlerSync_SomeHandlersNotSyncedTimeout verifies that WaitForHandlerSync returns
+// after the resourceSyncTimeout expires when some handlers have not synced.
+func TestWaitForHandlerSync_SomeHandlersNotSyncedTimeout(t *testing.T) {
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"handler1": &mockHandlerRegistration{synced: true},
+			"handler2": &mockHandlerRegistration{synced: false},
+		},
+		resourceSyncTimeout: 300 * time.Millisecond,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "WaitForHandlerSync should wait until timeout when some handlers are not synced")
+	assert.Less(t, elapsed, 2*time.Second, "WaitForHandlerSync should not exceed much more than the resourceSyncTimeout")
+}
+
+// TestWaitForHandlerSync_StopChanClosedBeforeSync verifies that WaitForHandlerSync returns early
+// when stopChan is closed before any handler has synced.
+func TestWaitForHandlerSync_StopChanClosedBeforeSync(t *testing.T) {
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"handler1": &mockHandlerRegistration{synced: false},
+		},
+		resourceSyncTimeout: 10 * time.Second,
+	}
+
+	stopCh := make(chan struct{})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		close(stopCh)
+	}()
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 2*time.Second, "WaitForHandlerSync should return early when stopChan is closed")
+}
+
+// TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_Synced verifies that WaitForHandlerSync
+// returns quickly when an InitialEventAsyncHandlerTracker has both upstream synced and no pending objects.
+func TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_Synced(t *testing.T) {
+	mockReg := &mockHandlerRegistration{synced: true}
+	tracker := schedulercache.NewQueueHandlerTracker(mockReg)
+
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"node": schedulercache.NewInitialEventHandlerRegistration(mockReg, tracker),
+		},
+		resourceSyncTimeout: 5 * time.Second,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.True(t, tracker.HasSynced(), "InitialEventAsyncHandlerTracker should report HasSynced=true")
+	assert.Less(t, elapsed, time.Second, "WaitForHandlerSync should return quickly when InitialEventAsyncHandlerTracker is synced")
+}
+
+// TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_UpstreamNotSynced verifies that
+// WaitForHandlerSync times out when an InitialEventAsyncHandlerTracker's upstream has not synced.
+func TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_UpstreamNotSynced(t *testing.T) {
+	mockReg := &mockHandlerRegistration{synced: false}
+	tracker := schedulercache.NewQueueHandlerTracker(mockReg)
+
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"node": schedulercache.NewInitialEventHandlerRegistration(mockReg, tracker),
+		},
+		resourceSyncTimeout: 300 * time.Millisecond,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.False(t, tracker.HasSynced(), "InitialEventAsyncHandlerTracker should report HasSynced=false when upstream not synced")
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "WaitForHandlerSync should timeout when tracker upstream is not synced")
+}
+
+// TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_PendingObjects verifies that
+// WaitForHandlerSync times out when an InitialEventAsyncHandlerTracker still has pending objects
+// in its queue even though the upstream informer has synced.
+func TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_PendingObjects(t *testing.T) {
+	mockReg := &mockHandlerRegistration{synced: true}
+	tracker := schedulercache.NewQueueHandlerTracker(mockReg)
+	tracker.Add("node1")
+	tracker.Add("node2")
+
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"node": schedulercache.NewInitialEventHandlerRegistration(mockReg, tracker),
+		},
+		resourceSyncTimeout: 300 * time.Millisecond,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.False(t, tracker.HasSynced(), "InitialEventAsyncHandlerTracker should report HasSynced=false when there are pending objects")
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "WaitForHandlerSync should timeout when tracker has pending objects")
+}
+
+// TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_CompletesAfterDone verifies that
+// WaitForHandlerSync returns successfully once all pending objects in an
+// InitialEventAsyncHandlerTracker are marked Done.
+func TestWaitForHandlerSync_InitialEventAsyncHandlerTracker_CompletesAfterDone(t *testing.T) {
+	mockReg := &mockHandlerRegistration{synced: true}
+	tracker := schedulercache.NewQueueHandlerTracker(mockReg)
+	tracker.Add("node1")
+
+	sc := &SchedulerCache{
+		registeredHandlers: map[string]kcache.ResourceEventHandlerRegistration{
+			"node": schedulercache.NewInitialEventHandlerRegistration(mockReg, tracker),
+		},
+		resourceSyncTimeout: 5 * time.Second,
+	}
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	// Simulate async handler completing processing of node1
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		tracker.Done("node1")
+	}()
+
+	start := time.Now()
+	sc.WaitForHandlerSync(stopCh)
+	elapsed := time.Since(start)
+
+	assert.True(t, tracker.HasSynced(), "InitialEventAsyncHandlerTracker should report HasSynced=true after all objects are Done")
+	assert.Less(t, elapsed, 2*time.Second, "WaitForHandlerSync should return after all pending objects are processed")
+	assert.GreaterOrEqual(t, elapsed, 100*time.Millisecond, "WaitForHandlerSync should wait until Done is called")
+}
+
+// fakeNumaReservation implements BindNumaReservation.
+type fakeNumaReservation struct {
+	resSets api.ResNumaSets
+}
+
+func (f fakeNumaReservation) ReservedNumaSets() api.ResNumaSets { return f.resSets }
+
+func TestReserveBindResources(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	task := api.NewTaskInfo(pod)
+	node := sc.Nodes["n1"]
+	podMeta := api.PodMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+
+	tests := []struct {
+		name       string
+		task       *api.TaskInfo
+		extensions map[string]BindContextExtension
+		wantSets   api.ResNumaSets
+	}{
+		{
+			name: "reservation extension is written",
+			task: task,
+			extensions: map[string]BindContextExtension{
+				"numa-aware": fakeNumaReservation{resSets: resSets("0-1")},
+			},
+			wantSets: resSets("0-1"),
+		},
+		{
+			name:       "no extension writes nothing",
+			task:       task,
+			extensions: map[string]BindContextExtension{},
+		},
+		{
+			name:       "unrelated extension is ignored",
+			task:       task,
+			extensions: map[string]BindContextExtension{"other": struct{}{}},
+		},
+		{
+			name: "empty reservation is ignored",
+			task: task,
+			extensions: map[string]BindContextExtension{
+				"numa-aware": fakeNumaReservation{},
+			},
+		},
+		{
+			name: "task without pod is ignored",
+			task: &api.TaskInfo{},
+			extensions: map[string]BindContextExtension{
+				"numa-aware": fakeNumaReservation{resSets: resSets("0-1")},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node.UnassignedNumaPods = nil
+			sc.reserveBindNumaResources(node, tt.task, &BindContext{
+				TaskInfo:   tt.task,
+				Extensions: tt.extensions,
+			})
+
+			if tt.wantSets == nil {
+				assert.Empty(t, node.UnassignedNumaPods)
+				return
+			}
+			got, ok := node.UnassignedNumaPods[podMeta]
+			require.True(t, ok)
+			assert.True(t, got["cpu"].Equals(tt.wantSets["cpu"]), "got %v, want %v", got["cpu"], tt.wantSets["cpu"])
+		})
+	}
+}
+
+func TestReserveBindResources_OverwritesExistingEntry(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	pod := buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil)
+	task := api.NewTaskInfo(pod)
+	node := sc.Nodes["n1"]
+	podMeta := api.PodMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+
+	ctx := &BindContext{
+		TaskInfo: task,
+		Extensions: map[string]BindContextExtension{
+			"numa-aware": fakeNumaReservation{resSets: resSets("0-1")},
+		},
+	}
+	sc.reserveBindNumaResources(node, task, ctx)
+
+	ctx.Extensions["numa-aware"] = fakeNumaReservation{resSets: resSets("4-5")}
+	sc.reserveBindNumaResources(node, task, ctx)
+
+	require.Len(t, node.UnassignedNumaPods, 1)
+	assert.True(t, node.UnassignedNumaPods[podMeta]["cpu"].Equals(mustParseCPUSet("4-5")))
+}
+
+func TestReserveBindResources_AccumulatesPodsOnSameNode(t *testing.T) {
+	sc := newCacheWithNodes("n1")
+	node := sc.Nodes["n1"]
+
+	pods := []*v1.Pod{
+		buildPod("ns1", "p1", "n1", v1.PodPending, nil, nil, nil),
+		buildPod("ns1", "p2", "n1", v1.PodPending, nil, nil, nil),
+	}
+	for i, pod := range pods {
+		task := api.NewTaskInfo(pod)
+		ctx := &BindContext{
+			TaskInfo: task,
+			Extensions: map[string]BindContextExtension{
+				"numa-aware": fakeNumaReservation{resSets: resSets(fmt.Sprintf("%d-%d", i*2, i*2+1))},
+			},
+		}
+		sc.reserveBindNumaResources(node, task, ctx)
+	}
+
+	require.Len(t, node.UnassignedNumaPods, len(pods))
+	for i, pod := range pods {
+		podMeta := api.PodMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+		got, ok := node.UnassignedNumaPods[podMeta]
+		require.True(t, ok, "missing reservation for %s", pod.Name)
+		assert.True(t, got["cpu"].Equals(mustParseCPUSet(fmt.Sprintf("%d-%d", i*2, i*2+1))))
+	}
+}
+
+// TestUpdateJobInfo_PropagatesNominatedHyperNode locks in the cache writeback
+// for gangpreempt/gangreclaim's NominatedHyperNode pin. Without this
+// propagation the pin is wiped by the next Snapshot+CloneStatusFrom, defeating
+// the per-subJob fast path in allocate.
+func TestUpdateJobInfo_PropagatesNominatedHyperNode(t *testing.T) {
+	jobID := api.JobID("ns/job")
+	subID := api.SubJobID("sub-1")
+
+	cached := &api.JobInfo{
+		UID: jobID,
+		SubJobs: map[api.SubJobID]*api.SubJobInfo{
+			subID: {UID: subID, Job: jobID},
+		},
+	}
+	sc := &SchedulerCache{
+		Jobs: map[api.JobID]*api.JobInfo{jobID: cached},
+	}
+
+	// Session-side copy carries the gangpreempt/gangreclaim decision.
+	sessionView := &api.JobInfo{
+		UID:                          jobID,
+		AllocatedHyperNode:           "hn-allocated",
+		AllocatedHyperNodeGeneration: 7,
+		SubJobs: map[api.SubJobID]*api.SubJobInfo{
+			subID: {
+				UID:                subID,
+				Job:                jobID,
+				AllocatedHyperNode: "hn-allocated",
+				NominatedHyperNode: "hn-nominated",
+			},
+		},
+	}
+
+	sc.updateJobInfo(sessionView)
+
+	assert.Equal(t, "hn-allocated", cached.AllocatedHyperNode)
+	assert.Equal(t, uint64(7), cached.AllocatedHyperNodeGeneration)
+	assert.Equal(t, "hn-allocated", cached.SubJobs[subID].AllocatedHyperNode)
+	assert.Equal(t, "hn-nominated", cached.SubJobs[subID].NominatedHyperNode,
+		"cache must persist NominatedHyperNode so the next cycle honors the gang-eviction pin")
+}
+
+// TestUpdateJobInfo_PropagatesNominationClear ensures that when allocate
+// clears NominatedHyperNode after consuming the pin, the empty value also
+// makes it back into the cache so the next session does not retry the stale
+// pin via the fast path.
+func TestUpdateJobInfo_PropagatesNominationClear(t *testing.T) {
+	jobID := api.JobID("ns/job")
+	subID := api.SubJobID("sub-1")
+
+	cached := &api.JobInfo{
+		UID: jobID,
+		SubJobs: map[api.SubJobID]*api.SubJobInfo{
+			subID: {UID: subID, Job: jobID, NominatedHyperNode: "hn-nominated"},
+		},
+	}
+	sc := &SchedulerCache{
+		Jobs: map[api.JobID]*api.JobInfo{jobID: cached},
+	}
+
+	sessionView := &api.JobInfo{
+		UID: jobID,
+		SubJobs: map[api.SubJobID]*api.SubJobInfo{
+			subID: {UID: subID, Job: jobID, NominatedHyperNode: ""},
+		},
+	}
+
+	sc.updateJobInfo(sessionView)
+
+	assert.Equal(t, "", cached.SubJobs[subID].NominatedHyperNode,
+		"cache must mirror allocate's clear-on-commit so the next cycle does not retry the consumed nomination")
+}
+
+// TestTaskUnschedulable_SyncsNominatedNodeNameToCache locks in that a
+// successful UpdatePodStatus with a non-empty nominatedNodeName is reflected
+// on the cache task's Pod pointer synchronously, without waiting on the pod
+// informer round-trip. This pairs with updateJobInfo's synchronous writeback
+// of NominatedHyperNode so the next session Snapshot sees a consistent
+// (NominatedHyperNode, NominatedNodeName) pair and validateNomination does
+// not spuriously invalidate the gangpreempt/gangreclaim pin.
+func TestTaskUnschedulable_SyncsNominatedNodeNameToCache(t *testing.T) {
+	owner := buildOwnerReference("j1")
+	pod := buildPod("c1", "p1", "", v1.PodPending, api.BuildResourceList("1", "1G"),
+		[]metav1.OwnerReference{owner}, make(map[string]string))
+	task := api.NewTaskInfo(pod)
+
+	job := api.NewJobInfo(task.Job, task)
+	sc := &SchedulerCache{
+		Jobs:          map[api.JobID]*api.JobInfo{task.Job: job},
+		StatusUpdater: &util.FakeStatusUpdater{},
+		Recorder:      record.NewFakeRecorder(32),
+	}
+
+	err := sc.taskUnschedulable(task, api.PodReasonUnschedulable, "pending", "n-nominated")
+	assert.NoError(t, err)
+
+	cachedTask, ok := sc.Jobs[task.Job].Tasks[task.UID]
+	assert.True(t, ok, "cache must still track the task after taskUnschedulable")
+	assert.Equal(t, "n-nominated", cachedTask.Pod.Status.NominatedNodeName,
+		"cache task's NominatedNodeName must reflect the API-server write synchronously, without waiting on the pod informer")
+	assert.Equal(t, "", pod.Status.NominatedNodeName,
+		"the caller's original Pod pointer must be untouched (taskUnschedulable deep-copies before mutating)")
+}
+
+// TestTaskUnschedulable_DoesNotSyncWhenNominatedNodeNameEmpty guards that
+// the cache sync only runs when we actually wrote a nominatedNodeName. The
+// empty-nominated case is used for regular unschedulable reasons that must
+// not clobber a previously written NominatedNodeName (per the existing
+// updateNomiNode guard).
+func TestTaskUnschedulable_DoesNotSyncWhenNominatedNodeNameEmpty(t *testing.T) {
+	owner := buildOwnerReference("j1")
+	pod := buildPod("c1", "p1", "", v1.PodPending, api.BuildResourceList("1", "1G"),
+		[]metav1.OwnerReference{owner}, make(map[string]string))
+	pod.Status.NominatedNodeName = "n-previous"
+	task := api.NewTaskInfo(pod)
+
+	job := api.NewJobInfo(task.Job, task)
+	sc := &SchedulerCache{
+		Jobs:          map[api.JobID]*api.JobInfo{task.Job: job},
+		StatusUpdater: &util.FakeStatusUpdater{},
+		Recorder:      record.NewFakeRecorder(32),
+	}
+
+	// Call taskUnschedulable with an empty nominatedNodeName - the sync
+	// must NOT touch the cached pod pointer for this case.
+	originalPod := sc.Jobs[task.Job].Tasks[task.UID].Pod
+	err := sc.taskUnschedulable(task, api.PodReasonUnschedulable, "still pending", "")
+	assert.NoError(t, err)
+	assert.Same(t, originalPod, sc.Jobs[task.Job].Tasks[task.UID].Pod,
+		"cache pod pointer must not be swapped when nominatedNodeName is empty")
+	assert.Equal(t, "n-previous", sc.Jobs[task.Job].Tasks[task.UID].Pod.Status.NominatedNodeName,
+		"previously written NominatedNodeName must remain intact")
+}
+
+// addDRAResource accumulates a user-controlled device count. A pod with two
+// same-deviceClass requests each near math.MaxInt64 (both individually valid:
+// the apiserver only rejects count <= 0) must not wrap the aggregate Count to a
+// negative value, which would later bypass the queue's DRA quota check.
+func TestAddDRAResource_saturates(t *testing.T) {
+	const dc = "gpu.example.com"
+	const maxInt64 = math.MaxInt64
+
+	m := make(map[string]*api.DRAResource)
+	addDRAResource(m, dc, maxInt64, nil)
+	addDRAResource(m, dc, maxInt64, nil)
+
+	if got := m[dc].Count; got < 0 {
+		t.Fatalf("addDRAResource wrapped to a negative aggregate Count (%d) for two MaxInt64 requests; want saturated non-negative", got)
+	}
+	if got := m[dc].Count; got != maxInt64 {
+		t.Fatalf("addDRAResource Count = %d for two MaxInt64 requests; want saturated to MaxInt64 (%d)", got, maxInt64)
+	}
+}
+
+func TestUpdateJobInfoPreservesNewerTaskPlacement(t *testing.T) {
+	cached := api.NewJobInfo("job")
+	cached.TaskPlacementGeneration = 4
+	cached.AllocatedTaskPlacementGeneration = 3
+	cached.AllocatedHyperNode = "cached"
+	session := cached.Clone()
+	cached.SubJobs["sub"] = &api.SubJobInfo{UID: "sub", Job: cached.UID, AllocatedHyperNode: "cached"}
+	session.SubJobs["sub"] = &api.SubJobInfo{UID: "sub", Job: cached.UID}
+	session.AllocatedHyperNode = "session"
+	session.SubJobs["sub"].AllocatedHyperNode = "session"
+	session.AllocatedTaskPlacementGeneration = 4
+	session.AllocatedHyperNodeGeneration = 8
+	session.AllocatedHyperNodeDirty = true
+	sc := &SchedulerCache{Jobs: map[api.JobID]*api.JobInfo{cached.UID: cached}}
+
+	// An informer event arrived after the Session snapshot.
+	cached.TaskPlacementGeneration++
+	sc.updateJobInfo(session)
+	assert.Equal(t, "cached", cached.AllocatedHyperNode)
+	assert.Equal(t, "cached", cached.SubJobs["sub"].AllocatedHyperNode)
+	assert.Equal(t, uint64(3), cached.AllocatedTaskPlacementGeneration)
+	assert.Equal(t, uint64(5), cached.TaskPlacementGeneration)
+	assert.False(t, cached.AllocatedHyperNodeDirty)
+
+	// A Session from the current task version can acknowledge reconciliation.
+	session.TaskPlacementGeneration = 5
+	session.AllocatedTaskPlacementGeneration = 5
+	sc.updateJobInfo(session)
+	assert.Equal(t, "session", cached.AllocatedHyperNode)
+	assert.Equal(t, "session", cached.SubJobs["sub"].AllocatedHyperNode)
+	assert.Equal(t, uint64(5), cached.AllocatedTaskPlacementGeneration)
+	assert.Equal(t, uint64(8), cached.AllocatedHyperNodeGeneration)
+	assert.True(t, cached.AllocatedHyperNodeDirty)
+	assert.True(t, cached.Clone().AllocatedHyperNodeDirty)
+
+	session.AllocatedHyperNodeDirty = false
+	sc.updateJobInfo(session)
+	assert.False(t, cached.AllocatedHyperNodeDirty)
 }

@@ -19,7 +19,7 @@ Enable collaboration and resource management between schedulers through shard-ba
 ### Architecture Overview
 An independent Agent scheduler is introduced to identify and make fast scheduling for Agent workloads. The scheduler improves the scheduling rate of individual Pods through optimized scheduling strategies and in-time Pod scheduling. It further increases overall scheduling throughput by leveraging parallel scheduling with multiple workers.
 
-When Agent workloads coexist with other workloads, the sharding controller dynamically divides nodes into shards based on defined policies like resource threshold, node type, etc. Each scheduler obtains schedulable nodes through shard synchronization and selects or prioritizes the corresponding nodes for scheduling. This enables multiple schedulers to perform parallel scheduling of different workloads based on different shards. Refer to the [sharding controller design and shard strategy](shard-controller.md) for details.   
+When Agent workloads coexist with other workloads, the sharding controller dynamically divides nodes into shards based on defined policies like resource threshold, node type, etc. Each scheduler obtains schedulable nodes through shard synchronization and selects or prioritizes the corresponding nodes for scheduling. This enables multiple schedulers to perform parallel scheduling of different workloads based on different shards. Refer to the [sharding controller design and shard strategy](sharding_controller.md) for details.   
 ![](images/agent-scheduler/overview.png)
 
 **Sharding Controller:** Dynamically assigns cluster nodes to different shards based on cluster nodes resource status and sharding strategy.
@@ -180,12 +180,13 @@ After Session open, scheduler obtain the nodes available for the current session
 In each scheduler, a coordinator is needed for detecting changes in NodeShards and calculating the nodes that can be used in the next scheduling cycle. Based on the in-use status of nodes in different shards and the nodes assigned to this scheduler's shard, the coordinator computes which nodes this scheduler can use in its next scheduling and update NodeShard to tell other schedulers which nodes are being used.
 
 #### Shard Coordinator in Agent Scheduler
-Sharding coordinator watch NodeShard changes and caculate available nodes for scheduler.  After all scheduler workers synchronized the available nodes, the coordinator updates NodesInUse/NodesToRemove/NodesToAdd fields of the NodeShard:
+Sharding coordinator watch NodeShard changes and calculate available nodes for scheduler.  After all scheduler workers synchronized the available nodes, the coordinator updates NodesInUse/NodesToRemove/NodesToAdd fields of the NodeShard:
 - If the NodeShard changes while no workers are actively scheduling, the coordinator calculates the schedulable nodes and updates NodesInUse/NodesToRemove/NodesToAdd field with the new list.
 - If the NodeShard changes while workers are actively scheduling, the coordinator cannot immediately update NodesInUse/NodesToRemove/NodesToAdd field, because the nodes currently used by workers may include other nodes. Once a worker completes a scheduling cycle, and if no other workers are scheduling or all workers have started using the nodes calculated by the coordinator after change, the coordinator updates NodesInUse/NodesToRemove/NodesToAdd field with the newly computed available nodes.
 
 #### Shard Coordinator in Volcano Scheduler
-Sharding coordinator watch NodeShard changes and calculate available nodes for scheduler. Coordinator updates the NodesInUse/NodesToRemove/NodesToAdd fields of the NodeShard immediately if no session is running. If there is session running, coordinator will update these fields after session closed.
+Sharding coordinator watch NodeShard changes and calculate available nodes for scheduler. Coordinator updates the NodesInUse/NodesToRemove/NodesToAdd fields of the NodeShard immediately if no session is running. If there is session running, to avoid difference between nodes in NodeShard and Nodes in Session, coordinator block updating until session close. After session is closed, updating flow will be waked up.
+![](images/agent-scheduler/volcano-shard-sync.png)
 
 
 ## Agent Scheduler Configuration

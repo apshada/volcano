@@ -85,7 +85,10 @@ func (ns *NPUDevices) AddResource(pod *v1.Pod) {
 	if !ns.HasDeviceRequest(pod) {
 		return
 	}
+	ns.addResource(pod.Annotations, pod)
+}
 
+func (ns *NPUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 	//Upper level mechanism has assured that the pod(task) has been scheduled to this node
 	//Judge if the pod has resource request on this device
 	podRes, err := ns.GetPodResource(pod)
@@ -94,10 +97,14 @@ func (ns *NPUDevices) AddResource(pod *v1.Pod) {
 			ns.NodeInf.Name, err)
 	}
 
-	coreAnnotation, ok := pod.Annotations[AscendNPUCore]
+	coreAnnotation, ok := annotations[AscendNPUCore]
 	if !ok {
 		return
 	}
+	if ns.PodAllocation == nil {
+		ns.PodAllocation = make(map[types.UID]string)
+	}
+	ns.PodAllocation[pod.UID] = coreAnnotation
 	ascendNPUCoreSplit := strings.Split(coreAnnotation, "-")
 
 	var allocChipID, chipVTemplate string
@@ -130,8 +137,12 @@ func (ns *NPUDevices) SubResource(pod *v1.Pod) {
 
 	coreAnnotation, ok := pod.Annotations[AscendNPUCore]
 	if !ok {
-		return
+		coreAnnotation, ok = ns.PodAllocation[pod.UID]
+		if !ok {
+			return
+		}
 	}
+	delete(ns.PodAllocation, pod.UID)
 
 	ascendNPUCoreSplit := strings.Split(coreAnnotation, "-")
 
@@ -155,7 +166,7 @@ func (ns *NPUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 }
 
 func (ns *NPUDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if AscendMindClusterVNPUEnable && checkVNPUResourcesInPod(pod) {
+	if devices.GetDeviceFlags().AscendMindClusterVNPUEnable && checkVNPUResourcesInPod(pod) {
 		return true
 	}
 	return false
@@ -179,17 +190,17 @@ func (ns *NPUDevices) ScoreNode(pod *v1.Pod, schedulePolicy string) float64 {
 	return 0
 }
 
-func (ns *NPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) error {
+func (ns *NPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) (*devices.DeviceReservation, error) {
 	klog.V(4).Infoln("DeviceSharing:Into AllocateToPod", pod.Name)
 	if ns == nil {
 		klog.V(LogDebugLev).Infof("UseAnnotation failed: %s", ArgumentError)
-		return errors.New(ArgumentError)
+		return nil, errors.New(ArgumentError)
 	}
 
 	podResReq, err := ns.GetPodResource(pod)
 	if err != nil {
 		klog.V(LogErrorLev).Infof("%s UseAnnotation get require task resource failed: %s", ns.Name, err)
-		return err
+		return nil, err
 	}
 
 	_, ok := ns.DowngradeCache[pod.Name]
@@ -200,15 +211,28 @@ func (ns *NPUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 	allocChipID, err := ns.SelectChipFromNode(podResReq)
 	if err != nil {
 		klog.V(LogErrorLev).Infof("UseAnnotation dynamic %s on %s err: %s", pod.Name, ns.NodeInf.Name, err)
-		return err
+		return nil, err
 	}
 	klog.V(LogDebugLev).Infof("dynamic vnpu UseAnnotation allocChipID:<%s>", allocChipID)
-	ns.SetNPUTopologyToPodFn(kubeClient, pod, podResReq, allocChipID, ns.VT)
-	return nil
+	annotations := ns.BuildNPUTopologyAnnotations(pod, podResReq, allocChipID, ns.VT)
+	ns.addResource(annotations, pod)
+	return &devices.DeviceReservation{
+		DeviceType:  DeviceName,
+		Annotations: annotations,
+	}, nil
 }
 
-func (ns *NPUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) error {
-	return nil
+func (ns *NPUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) (*devices.DeviceReservation, error) {
+	if ns == nil || pod == nil {
+		return nil, nil
+	}
+	ns.SubResource(pod)
+
+	keys := []string{PodPredicateTime, AscendNPUCore}
+	return &devices.DeviceReservation{
+		DeviceType:  DeviceName,
+		Annotations: devices.AnnotationKeyMap(keys),
+	}, nil
 }
 
 func (ns *NPUDevices) GetStatus() string {
@@ -218,4 +242,106 @@ func (ns *NPUDevices) GetStatus() string {
 // GetIgnoredDevices return device names which wish vc-scheduler to ignore
 func (ns *NPUDevices) GetIgnoredDevices() []string {
 	return []string{""}
+}
+
+// DeepCopy returns a deep copy of NPUDevices for use in dry-run simulation.
+func (ns *NPUDevices) DeepCopy() interface{} {
+	if ns == nil {
+		return nil
+	}
+	cp := &NPUDevices{
+		Name:      ns.Name,
+		FrameAttr: ns.FrameAttr,
+	}
+
+	// Deep copy NodeInf maps
+	cp.NodeInf = NodeInf{
+		Name:              ns.NodeInf.Name,
+		BaseDeviceInfo:    ns.NodeInf.BaseDeviceInfo,
+		Address:           ns.NodeInf.Address,
+		SuperPodID:        ns.NodeInf.SuperPodID,
+		DevInfoUpdateTime: ns.NodeInf.DevInfoUpdateTime,
+		Capability:        make(map[v1.ResourceName]float64, len(ns.NodeInf.Capability)),
+		Allocate:          make(map[v1.ResourceName]float64, len(ns.NodeInf.Allocate)),
+		Idle:              make(map[v1.ResourceName]float64, len(ns.NodeInf.Idle)),
+		Annotation:        make(map[string]string, len(ns.NodeInf.Annotation)),
+		Label:             make(map[string]string, len(ns.NodeInf.Label)),
+	}
+	for k, v := range ns.NodeInf.Capability {
+		cp.NodeInf.Capability[k] = v
+	}
+	for k, v := range ns.NodeInf.Allocate {
+		cp.NodeInf.Allocate[k] = v
+	}
+	for k, v := range ns.NodeInf.Idle {
+		cp.NodeInf.Idle[k] = v
+	}
+	for k, v := range ns.NodeInf.Annotation {
+		cp.NodeInf.Annotation[k] = v
+	}
+	for k, v := range ns.NodeInf.Label {
+		cp.NodeInf.Label[k] = v
+	}
+
+	// Deep copy NPUDevice
+	cp.NPUDevice = NPUDevice{
+		VT: VTemplate{
+			Temp: ns.NPUDevice.VT.Temp,
+			Data: make(map[string]VResource, len(ns.NPUDevice.VT.Data)),
+		},
+		ChipKind:         ns.NPUDevice.ChipKind,
+		ServerType:       ns.NPUDevice.ServerType,
+		TotalChipNum:     ns.NPUDevice.TotalChipNum,
+		AiCorePerChip:    ns.NPUDevice.AiCorePerChip,
+		FreeChipNum:      ns.NPUDevice.FreeChipNum,
+		TotalRes:         ns.NPUDevice.TotalRes,
+		ValidVNode:       ns.NPUDevice.ValidVNode,
+		ChipType:         ns.NPUDevice.ChipType,
+		Chips:            make(map[int]*VChip, len(ns.NPUDevice.Chips)),
+		UnhealthyChipIds: make(map[int]struct{}, len(ns.NPUDevice.UnhealthyChipIds)),
+		DowngradeCache:   make(map[string]struct{}, len(ns.NPUDevice.DowngradeCache)),
+		ConCache:         make(map[string]map[types.UID]struct{}, len(ns.NPUDevice.ConCache)),
+		PodAllocation:    make(map[types.UID]string, len(ns.NPUDevice.PodAllocation)),
+	}
+	for k, v := range ns.NPUDevice.VT.Data {
+		cp.NPUDevice.VT.Data[k] = v
+	}
+	for k := range ns.NPUDevice.UnhealthyChipIds {
+		cp.NPUDevice.UnhealthyChipIds[k] = struct{}{}
+	}
+	for k := range ns.NPUDevice.DowngradeCache {
+		cp.NPUDevice.DowngradeCache[k] = struct{}{}
+	}
+	for k, inner := range ns.NPUDevice.ConCache {
+		newInner := make(map[types.UID]struct{}, len(inner))
+		for uid := range inner {
+			newInner[uid] = struct{}{}
+		}
+		cp.NPUDevice.ConCache[k] = newInner
+	}
+	for uid, coreAnnotation := range ns.NPUDevice.PodAllocation {
+		cp.NPUDevice.PodAllocation[uid] = coreAnnotation
+	}
+	for id, chip := range ns.NPUDevice.Chips {
+		newChip := &VChip{
+			Name:        chip.Name,
+			Kind:        chip.Kind,
+			IsDual:      chip.IsDual,
+			Unstable:    chip.Unstable,
+			CoreNum:     chip.CoreNum,
+			SegmentFlag: chip.SegmentFlag,
+			TotalRes:    chip.TotalRes,
+			UsedRes:     chip.UsedRes,
+			FreeRes:     chip.FreeRes,
+			ID:          make([]string, len(chip.ID)),
+			PodMap:      make(map[string]*v1.Pod, len(chip.PodMap)),
+		}
+		copy(newChip.ID, chip.ID)
+		for uid, pod := range chip.PodMap {
+			newChip.PodMap[uid] = pod
+		}
+		cp.NPUDevice.Chips[id] = newChip
+	}
+
+	return cp
 }

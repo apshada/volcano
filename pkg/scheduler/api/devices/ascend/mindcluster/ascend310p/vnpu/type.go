@@ -43,6 +43,11 @@ type NPUDevice struct {
 	// for Concurrent task. not same core request task only has one on a node in same time.
 	// nodeName: templateName:taskUID
 	ConCache map[string]map[types.UID]struct{} //types.UID equals to pod.UID
+
+	// PodAllocation records scheduler-owned chip assignment annotations for pods
+	// allocated in the current session. It lets Release roll back in-memory state
+	// without depending on Pod.Annotations being mutated before bind.
+	PodAllocation map[types.UID]string
 }
 
 type NodeInf struct {
@@ -345,7 +350,7 @@ const (
 	// NodedNodeHealtyStatuskey  is the key of node healthy status from configmap data of noded
 	NodedNodeHealtyStatuskey = "nodedNodeHealtyStatus"
 	// NodeSubHealthy means there is some fault on the node which is reported by nodeD, but will not immediately
-	// make node unhealthy, this status will prevent new task schduled on this node and reschedule will not consider
+	// make node unhealthy, this status will prevent new tasks from being scheduled on this node and rescheduling will not consider
 	// this node
 	NodeSubHealthy = "SubHealthy"
 	// NodeUnHealthyByNodeD is the node unhealthy status reported by nodeD configmap,

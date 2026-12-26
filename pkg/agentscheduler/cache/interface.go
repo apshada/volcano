@@ -25,13 +25,15 @@ import (
 	"context"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	vcclient "volcano.sh/apis/pkg/client/clientset/versioned"
+	vcinformer "volcano.sh/apis/pkg/client/informers/externalversions"
 	agentapi "volcano.sh/volcano/pkg/agentscheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/api"
 	k8sutil "volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
@@ -54,6 +56,11 @@ type Cache interface {
 	// TODO(jinzhej): clean up expire Tasks.
 	AddBindTask(bindCtx *agentapi.BindContext) error
 
+	// RecordCandidateNodesInBinder records candidate nodes to be checked in binder and these nodes are waiting to be checked in binder.
+	RecordCandidateNodesInBinder(nodes []*api.NodeInfo)
+
+	RemoveCandidateNodesFromBinder(nodes []*api.NodeInfo)
+
 	// Client returns the kubernetes clientSet, which can be used by plugins
 	Client() kubernetes.Interface
 
@@ -68,6 +75,9 @@ type Cache interface {
 	// SharedInformerFactory return scheduler SharedInformerFactory
 	SharedInformerFactory() informers.SharedInformerFactory
 
+	// SharedInformerFactory return scheduler vc SharedInformerFactory
+	VCSharedInformerFactory() vcinformer.SharedInformerFactory
+
 	// SetMetricsConf set the metrics server related configuration
 	SetMetricsConf(conf map[string]string)
 
@@ -78,7 +88,7 @@ type Cache interface {
 	RegisterBinder(name string, binder interface{})
 
 	// SharedDRAManager returns the shared DRAManager
-	SharedDRAManager() framework.SharedDRAManager
+	SharedDRAManager() fwk.SharedDRAManager
 
 	// UpdateSnapshot is used to update the passed-in snapshot to ensure consistency between the cache's nodeinfo and the snapshot.
 	UpdateSnapshot(snapshot *k8sutil.Snapshot) error
@@ -94,6 +104,15 @@ type Cache interface {
 
 	// GetTaskInfo returns the TaskInfo from the cache with the given taskID.
 	GetTaskInfo(taskID api.TaskID) (*api.TaskInfo, bool)
+
+	//UpdateNodeShardStatus update status in nodeshard
+	UpdateNodeShardStatus(shardName string, usedNodeInCache sets.Set[string]) error
+
+	// OnWorkerStartSchedulingCycle is called when scheduler worker start a new scheduling cycle
+	OnWorkerStartSchedulingCycle(index int, schedCtx *agentapi.SchedulingContext)
+
+	// OnWorkerEndSchedulingCycle is called when scheduler worker end a scheduling cycle
+	OnWorkerEndSchedulingCycle(index int)
 }
 
 // Binder interface for binding task and hostname

@@ -105,11 +105,20 @@ rules:
     resources: ["resourceclaims/status"]
     verbs: ["update"]
   - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims/binding"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["resource.k8s.io"]
     resources: ["deviceclasses","resourceslices"]
     verbs: ["get", "list", "watch", "create"]
+  - apiGroups: [ "resource.k8s.io" ]
+    resources: [ "devicetaintrules" ]
+    verbs: [ "get", "list", "watch" ]
   - apiGroups: ["shard.volcano.sh"]
     resources: ["nodeshards"]
-    verbs: ["list", "watch", "get", "update"]
+    verbs: ["list", "watch", "get"]
+  - apiGroups: ["shard.volcano.sh"]
+    resources: ["nodeshards/status"]
+    verbs: ["update"]
 ---
 kind: ClusterRoleBinding
 apiVersion: rbac.authorization.k8s.io/v1
@@ -140,7 +149,7 @@ metadata:
     {{- mustMerge (.Values.custom.scheduler_labels | default (dict)) (.Values.custom.common_labels | default (dict)) | toYaml | nindent 4 }}
     {{- end }}
 spec:
-  replicas: {{ .Values.custom.scheduler_replicas }}
+  replicas: {{ .Values.custom.agent_scheduler_replicas }}
   selector:
     matchLabels:
       app: agent-scheduler
@@ -174,7 +183,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ .Release.Name }}-agent-scheduler
-          image: {{ .Values.basic.image_registry }}/{{.Values.basic.agent_scheduler_image_name}}:{{.Values.basic.image_tag_version}}
+          image: {{ .Values.basic.image_registry }}/{{.Values.basic.agent_scheduler_image_name}}:{{ .Values.basic.agent_scheduler_image_tag_version | default .Values.basic.image_tag_version }}
           {{- if .Values.custom.scheduler_resources }}
           resources:
           {{- toYaml .Values.custom.scheduler_resources | nindent 12 }}
@@ -211,10 +220,13 @@ spec:
             {{- if .Values.custom.scheduler_feature_gates }}
             - --feature-gates={{ .Values.custom.scheduler_feature_gates }}
             {{- end }}
-            {{- if .Values.custom.ignored_provisioners }}
-            - --ignored-provisioners={{ .Values.custom.ignored_provisioners}}
+            - --scheduler-worker-count={{.Values.custom.agent_scheduler_worker_count}}
+            {{- if .Values.custom.agent_scheduler_sharding_mode }}
+            - --scheduler-sharding-mode={{.Values.custom.agent_scheduler_sharding_mode}}
             {{- end}}
-            - --worker-count={{.Values.custom.agent_scheduler_worker_count}}
+            {{- if .Values.custom.agent_scheduler_sharding_name }}
+            - --scheduler-sharding-name={{.Values.custom.agent_scheduler_sharding_name}}
+            {{- end }}
             - -v={{.Values.custom.scheduler_log_level}}
             - 2>&1
           env:

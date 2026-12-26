@@ -31,6 +31,7 @@ import (
 	componentbaseoptions "k8s.io/component-base/config/options"
 	"k8s.io/component-base/featuregate"
 
+	voptions "volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/features"
 	"volcano.sh/volcano/pkg/kube"
 	commonutil "volcano.sh/volcano/pkg/util"
@@ -55,9 +56,8 @@ func TestAddFlags(t *testing.T) {
 	fs.Parse(args)
 
 	// This is a snapshot of expected options parsed by args.
-	expected := &ServerOption{
-		SchedulerName: agentSchedulerName,
-		ResyncPeriod:  0,
+	serverOptions := &voptions.ServerOption{
+		ResyncPeriod: 0,
 		LeaderElection: config.LeaderElectionConfiguration{
 			LeaderElect:       true,
 			LeaseDuration:     metav1.Duration{Duration: 60 * time.Second},
@@ -66,7 +66,8 @@ func TestAddFlags(t *testing.T) {
 			ResourceLock:      resourcelock.LeasesResourceLock,
 			ResourceNamespace: defaultLockObjectNamespace,
 		},
-		ListenAddress: defaultListenAddress,
+		ListenAddress:    defaultListenAddress,
+		EnableCSIStorage: true,
 		KubeClientOptions: kube.ClientOptions{
 			Master:     "",
 			KubeConfig: "",
@@ -80,7 +81,14 @@ func TestAddFlags(t *testing.T) {
 		NodeWorkerThreads:             defaultNodeWorkers,
 		CacheDumpFileDir:              "/tmp",
 		DisableDefaultSchedulerConfig: false,
-		ScheduleWorkerCount:           defaultScheduleWorkerCount,
+		ResourceSyncTimeout:           60 * time.Second,
+	}
+	expected := &ServerOption{
+		ServerOption:        serverOptions,
+		SchedulerName:       defaultSchedulerName,
+		ScheduleWorkerCount: defaultScheduleWorkerCount,
+		ShardingMode:        commonutil.NoneShardingMode,
+		ShardName:           defaultSchedulerName,
 	}
 	expectedFeatureGates := map[featuregate.Feature]bool{
 		features.PodDisruptionBudgetsSupport: false,
@@ -93,4 +101,41 @@ func TestAddFlags(t *testing.T) {
 	for k, v := range expectedFeatureGates {
 		assert.Equal(t, v, utilfeature.DefaultFeatureGate.Enabled(k))
 	}
+}
+
+func TestCheckOptionOrDieSyncsAgentShardingOptions(t *testing.T) {
+	fs := pflag.NewFlagSet("shardingtest", pflag.ExitOnError)
+	s := NewServerOption()
+	commonutil.LeaderElectionDefault(&s.LeaderElection)
+	componentbaseoptions.BindLeaderElectionFlags(&s.LeaderElection, fs)
+	s.AddFlags(fs)
+	s.LeaderElection.ResourceName = commonutil.GenerateComponentName([]string{s.SchedulerName})
+
+	err := fs.Parse([]string{
+		"--scheduler-sharding-mode=hard",
+		"--scheduler-sharding-name=agent-scheduler",
+	})
+	assert.NoError(t, err)
+
+	err = s.CheckOptionOrDie()
+	assert.NoError(t, err)
+	assert.Equal(t, commonutil.HardShardingMode, s.ShardingMode)
+	assert.Equal(t, defaultShardName, s.ShardName)
+	assert.Equal(t, commonutil.HardShardingMode, s.ServerOption.ShardingMode)
+	assert.Equal(t, defaultShardName, s.ServerOption.ShardName)
+}
+
+func TestCheckOptionOrDieRejectsNonPositiveScheduleWorkerCount(t *testing.T) {
+	fs := pflag.NewFlagSet("worker-count-test", pflag.ExitOnError)
+	s := NewServerOption()
+	commonutil.LeaderElectionDefault(&s.LeaderElection)
+	componentbaseoptions.BindLeaderElectionFlags(&s.LeaderElection, fs)
+	s.AddFlags(fs)
+	s.LeaderElection.ResourceName = commonutil.GenerateComponentName([]string{s.SchedulerName})
+
+	err := fs.Parse([]string{"--scheduler-worker-count=0"})
+	assert.NoError(t, err)
+
+	err = s.CheckOptionOrDie()
+	assert.EqualError(t, err, "scheduler-worker-count must be greater than 0")
 }

@@ -29,8 +29,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
+	fwk "k8s.io/kube-scheduler/framework"
 
+	nodeshardv1alpha1 "volcano.sh/apis/pkg/apis/shard/v1alpha1"
 	vcclient "volcano.sh/apis/pkg/client/clientset/versioned"
 	"volcano.sh/volcano/pkg/scheduler/api"
 )
@@ -76,13 +77,14 @@ type Cache interface {
 	// ClientConfig returns the rest config
 	ClientConfig() *rest.Config
 
-	UpdateSchedulerNumaInfo(sets map[string]api.ResNumaSets) error
-
 	// SharedInformerFactory return scheduler SharedInformerFactory
 	SharedInformerFactory() informers.SharedInformerFactory
 
 	// SetMetricsConf set the metrics server related configuration
 	SetMetricsConf(conf map[string]string)
+
+	// GetMetricsConf returns the metrics server related configuration
+	GetMetricsConf() map[string]string
 
 	// EventRecorder returns the event recorder
 	EventRecorder() record.EventRecorder
@@ -91,10 +93,18 @@ type Cache interface {
 	RegisterBinder(name string, binder interface{})
 
 	// SharedDRAManager returns the shared DRAManager
-	SharedDRAManager() framework.SharedDRAManager
+	SharedDRAManager() fwk.SharedDRAManager
 
 	// IsJobTerminated returns if the job was terminated
 	IsJobTerminated(jobId api.JobID) bool
+	//UpdateNodeShardStatus update status in nodeshard
+	UpdateNodeShardStatus(nodeShardName string) error
+
+	//OnSessionOpen is called before session open
+	OnSessionOpen()
+
+	//OnSessionClose is called after session close
+	OnSessionClose()
 }
 
 // Binder interface for binding task and hostname
@@ -112,6 +122,7 @@ type StatusUpdater interface {
 	UpdatePodStatus(pod *v1.Pod) (*v1.Pod, error)
 	UpdatePodGroup(pg *api.PodGroup) (*api.PodGroup, error)
 	UpdateQueueStatus(queue *api.QueueInfo) error
+	UpdateNodeShardStatus(nodeshard *nodeshardv1alpha1.NodeShard) (*nodeshardv1alpha1.NodeShard, error)
 }
 
 // BatchBinder updates podgroup or job information

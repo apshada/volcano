@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,7 +37,6 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
-	k8sutil "k8s.io/kubernetes/pkg/scheduler/util"
 
 	fwk "k8s.io/kube-scheduler/framework"
 
@@ -109,8 +107,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 	preemptorsMap := map[api.QueueID]*util.PriorityQueue{}
 	preemptorTasks := map[api.JobID]*util.PriorityQueue{}
 
-	var underRequest []*api.JobInfo
-	queues := map[api.QueueID]*api.QueueInfo{}
+	underRequestByQueue := map[api.QueueID][]*api.JobInfo{}
 
 	for _, job := range ssn.Jobs {
 		if job.IsPending() {
@@ -122,12 +119,9 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			continue
 		}
 
-		if queue, found := ssn.Queues[job.Queue]; !found {
+		if _, found := ssn.Queues[job.Queue]; !found {
+			klog.V(3).Infof("Queue <%s> not found for Job <%s/%s>, skip preemption", job.Queue, job.Namespace, job.Name)
 			continue
-		} else if _, existed := queues[queue.UID]; !existed {
-			klog.V(3).Infof("Added Queue <%s> for Job <%s/%s>",
-				queue.Name, job.Namespace, job.Name)
-			queues[queue.UID] = queue
 		}
 
 		// check job if starving for more resources.
@@ -146,7 +140,7 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			preemptorsMap[job.Queue] = util.NewPriorityQueue(ssn.JobOrderFn)
 		}
 		preemptorsMap[job.Queue].Push(job)
-		underRequest = append(underRequest, job)
+		underRequestByQueue[job.Queue] = append(underRequestByQueue[job.Queue], job)
 		preemptorTasks[job.UID] = util.NewPriorityQueue(ssn.TaskOrderFn)
 		for _, task := range job.TaskStatusIndex[api.Pending] {
 			if task.SchGated {
@@ -156,9 +150,22 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 		}
 	}
 
+	// If plugin defines queue order function, use it to order queues.
+	queues := util.NewPriorityQueue(ssn.QueueOrderFn)
+	for queueID := range preemptorsMap {
+		if queue, found := ssn.Queues[queueID]; found {
+			queues.Push(queue)
+		}
+	}
+
 	ph := util.NewPredicateHelper()
 	// Preemption between Jobs within Queue.
-	for _, queue := range queues {
+	for {
+		if queues.Empty() {
+			break
+		}
+
+		queue := queues.Pop().(*api.QueueInfo)
 		for {
 			preemptors := preemptorsMap[queue.UID]
 
@@ -171,8 +178,6 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 			preemptorJob := preemptors.Pop().(*api.JobInfo)
 
 			stmt := framework.NewStatement(ssn)
-			var assigned bool
-			var err error
 			for {
 				// If job is not request more resource, then stop preempting.
 				if !ssn.JobStarving(preemptorJob) {
@@ -188,13 +193,15 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 				preemptor := preemptorTasks[preemptorJob.UID].Pop().(*api.TaskInfo)
 
-				assigned, err = pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
+				_, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
 					// Ignore non running task.
 					if !api.PreemptableStatus(task.Status) {
 						return false
 					}
-					// BestEffort pod is not supported to preempt unBestEffort pod.
-					if preemptor.BestEffort && !task.BestEffort {
+					// A task without scheduling requests cannot preempt one that has them.
+					// DRA-only and PVC-only tasks compete for devices or volume attach slots, so
+					// empty ordinary requests do not disqualify them from preemption.
+					if !preemptor.HasSchedulingResourceRequests() && task.HasSchedulingResourceRequests() {
 						return false
 					}
 					if !task.Preemptable {
@@ -214,38 +221,38 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 
 			// Commit changes only if job is pipelined, otherwise try next job.
 			if ssn.JobPipelined(preemptorJob) {
+				hasEvictions := stmt.HasEvictions()
 				stmt.Commit()
+				if hasEvictions {
+					metrics.RegisterEvictionTransaction(pmpt.Name())
+				}
 			} else {
 				stmt.Discard()
 				continue
 			}
-
-			if assigned {
-				preemptors.Push(preemptorJob)
-			}
 		}
 
 		// Preemption between Task within Job.
-		for _, job := range underRequest {
-			// Fix: preemptor numbers lose when in same job
-			preemptorTasks[job.UID] = util.NewPriorityQueue(ssn.TaskOrderFn)
+		for _, job := range underRequestByQueue[queue.UID] {
+			// Here we need to use a scoped intraJob priority queue instead of overwriting preemptorTasks[job.UID].
+			// The original preemptorTasks map is populated during job discovery (lines above)
+			// and consumed by the "Preemption between Jobs within Queue" loop.
+			// Overwriting it here causes preemptors from other queues' starving jobs to be
+			// lost due to non-deterministic Go map iteration order in multi-queue scenarios.
+			intraJobPreemptors := util.NewPriorityQueue(ssn.TaskOrderFn)
 			for _, task := range job.TaskStatusIndex[api.Pending] {
 				// Again, skip scheduling gated tasks
 				if task.SchGated {
 					continue
 				}
-				preemptorTasks[job.UID].Push(task)
+				intraJobPreemptors.Push(task)
 			}
 			for {
-				if _, found := preemptorTasks[job.UID]; !found {
+				if intraJobPreemptors.Empty() {
 					break
 				}
 
-				if preemptorTasks[job.UID].Empty() {
-					break
-				}
-
-				preemptor := preemptorTasks[job.UID].Pop().(*api.TaskInfo)
+				preemptor := intraJobPreemptors.Pop().(*api.TaskInfo)
 
 				stmt := framework.NewStatement(ssn)
 				assigned, err := pmpt.preempt(ssn, stmt, preemptor, func(task *api.TaskInfo) bool {
@@ -253,8 +260,10 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 					if !api.PreemptableStatus(task.Status) {
 						return false
 					}
-					// BestEffort pod is not supported to preempt unBestEffort pod.
-					if preemptor.BestEffort && !task.BestEffort {
+					// A task without scheduling requests cannot preempt one that has them.
+					// DRA-only and PVC-only tasks compete for devices or volume attach slots, so
+					// empty ordinary requests do not disqualify them from preemption.
+					if !preemptor.HasSchedulingResourceRequests() && task.HasSchedulingResourceRequests() {
 						return false
 					}
 					// should skip not preemptable pod
@@ -268,11 +277,17 @@ func (pmpt *Action) Execute(ssn *framework.Session) {
 				if err != nil {
 					klog.V(3).Infof("Preemptor <%s/%s> failed to preempt Task , err: %s", preemptor.Namespace, preemptor.Name, err)
 				}
-				stmt.Commit()
 
-				// If no preemption, next job.
+				// Only commit if preemption was successful, otherwise discard to rollback evictions.
+				// This is consistent with between-job preemption which checks JobPipelined before committing.
 				if !assigned {
+					stmt.Discard()
 					break
+				}
+				hasEvictions := stmt.HasEvictions()
+				stmt.Commit()
+				if hasEvictions {
+					metrics.RegisterEvictionTransaction(pmpt.Name())
 				}
 			}
 		}
@@ -288,7 +303,7 @@ func (pmpt *Action) preempt(
 	filter func(*api.TaskInfo) bool,
 	predicateHelper util.PredicateHelper,
 ) (bool, error) {
-	// Check whether the task is eligible to preempt others, e.g., check preemptionPolicy is `Never` or not
+	// Policy-only eligibility (e.g. preemptionPolicy=Never) does not depend on predicates.
 	if err := pmpt.taskEligibleToPreempt(preemptor); err != nil {
 		return false, err
 	}
@@ -297,15 +312,29 @@ func (pmpt *Action) preempt(
 		return false, fmt.Errorf("PrePredicate for task %s/%s failed for: %v", preemptor.Namespace, preemptor.Name, err)
 	}
 
-	// we should filter out those nodes that are UnschedulableAndUnresolvable status got in allocate action
-	allNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(preemptor)
-	predicateNodes, _ := predicateHelper.PredicateNodes(preemptor, allNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache)
-
-	if pmpt.enableTopologyAwarePreemption {
-		return pmpt.topologyAwarePreempt(ssn, stmt, preemptor, filter, predicateNodes)
+	// Nominated-node eligibility depends on predicates, so it must run after PrePredicateFn.
+	if err := pmpt.nominatedNodeEligibleToPreempt(preemptor); err != nil {
+		return false, err
 	}
 
-	return pmpt.normalPreempt(ssn, stmt, preemptor, filter, predicateNodes)
+	// we should filter out those nodes that are UnschedulableAndUnresolvable status got in allocate action
+	allNodes := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(preemptor)
+	predicateNodes, _ := predicateHelper.PredicateNodes(preemptor, allNodes, ssn.PredicateForPreemptAction, pmpt.enablePredicateErrorCache, ssn.NodesInShard)
+
+	candidateNodes := util.GetPredicatedNodeByShard(predicateNodes, ssn.NodesInShard)
+	var preemptSuccess bool
+	var err error
+	//try to preempt in order if multiple candidate Nodes group with priority exist
+	for _, nodes := range candidateNodes {
+		if pmpt.enableTopologyAwarePreemption {
+			if preemptSuccess, err = pmpt.topologyAwarePreempt(ssn, stmt, preemptor, filter, nodes); preemptSuccess {
+				break
+			}
+		} else if preemptSuccess, err = pmpt.normalPreempt(ssn, stmt, preemptor, filter, nodes); preemptSuccess {
+			break
+		}
+	}
+	return preemptSuccess, err
 }
 
 func (pmpt *Action) normalPreempt(
@@ -348,99 +377,118 @@ func (pmpt *Action) normalPreempt(
 			continue
 		}
 
+		// Use a temporary statement per node attempt so that eviction operations
+		// are isolated. On success the operations are merged into the caller's
+		// statement; on failure they are discarded, so evictions are only committed
+		// when preemption succeeds.
+		nodeStmt := framework.NewStatement(ssn)
+
 		victimsQueue := ssn.BuildVictimsPriorityQueue(victims, preemptor)
 		// Preempt victims for tasks, pick lowest priority task first.
 		preempted := api.EmptyResource()
+		preemptorFits := preemptorFitsOnNode(ssn, currentQueue, preemptor, node)
 
 		for !victimsQueue.Empty() {
-			// If reclaimed enough resources, break loop to avoid Sub panic.
-			// Preempt action is about preempt in same queue, which job is not allocatable in allocate action, due to:
-			// 1. cluster has free resource, but queue not allocatable
-			// 2. cluster has no free resource, but queue not allocatable
-			// 3. cluster has no free resource, but queue allocatable
-			// for case 1 and 2, high priority job/task can preempt low priority job/task in same queue;
-			// for case 3, it need to do reclaim resource from other queue, in reclaim action;
-			// so if current queue is not allocatable(the queue will be overused when consider current preemptor's requests)
-			// or current idle resource is not enough for preemptor, it need to continue preempting
-			// otherwise, break out
-			if ssn.Allocatable(currentQueue, preemptor) && preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) {
+			if preemptorFits {
 				break
 			}
 			preemptee := victimsQueue.Pop().(*api.TaskInfo)
 			klog.V(3).Infof("Try to preempt Task <%s/%s> for Task <%s/%s>",
 				preemptee.Namespace, preemptee.Name, preemptor.Namespace, preemptor.Name)
-			if err := stmt.Evict(preemptee, "preempt"); err != nil {
-				klog.Errorf("Failed to preempt Task <%s/%s> for Task <%s/%s>: %v",
-					preemptee.Namespace, preemptee.Name, preemptor.Namespace, preemptor.Name, err)
-				continue
-			}
+			nodeStmt.Evict(preemptee, "preempt")
 			preempted.Add(preemptee.Resreq)
+			preemptorFits = preemptorFitsOnNode(ssn, currentQueue, preemptor, node)
 		}
 
-		evictionOccurred := false
-		if !preempted.IsEmpty() {
-			evictionOccurred = true
-		}
+		// A PVC-only victim can release an attach slot without releasing any
+		// scalar resources. Nomination follows the eviction operation itself.
+		evictionOccurred := nodeStmt.HasEvictions()
 
 		metrics.RegisterPreemptionAttempts()
 		klog.V(3).Infof("Preempted <%v> for Task <%s/%s> requested <%v>.",
 			preempted, preemptor.Namespace, preemptor.Name, preemptor.InitResreq)
 
 		// If preemptor's queue is not allocatable, it means preemptor cannot be allocated. So no need care about the node idle resource
-		if ssn.Allocatable(currentQueue, preemptor) && preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) {
-			if err := stmt.Pipeline(preemptor, node.Name, evictionOccurred); err != nil {
+		if preemptorFits {
+			if err := nodeStmt.Pipeline(preemptor, node.Name, evictionOccurred); err != nil {
 				klog.Errorf("Failed to pipeline Task <%s/%s> on Node <%s>",
 					preemptor.Namespace, preemptor.Name, node.Name)
-				if rollbackErr := stmt.UnPipeline(preemptor); rollbackErr != nil {
-					klog.Errorf("Failed to unpipeline Task %v on %v in Session %v for %v.",
-						preemptor.UID, node.Name, ssn.UID, rollbackErr)
-				}
+				// Pipeline failed: discard all evictions for this node and try the next one.
+				nodeStmt.Discard()
+				continue
 			}
 
-			// Ignore pipeline error, will be corrected in next scheduling loop.
+			// Pipeline succeeded: merge this node's operations into the caller's statement.
+			stmt.Merge(nodeStmt)
 			assigned = true
-
 			break
 		}
+
+		// Not enough resources on this node even after evictions: discard and try next node.
+		nodeStmt.Discard()
 	}
 
 	return assigned, nil
 }
 
+// preemptorFitsOnNode checks whether the preemptor fits the node after tentative evictions.
+// A job may not be allocatable because:
+// 1. The cluster has free resources, but the queue is not allocatable.
+// 2. The cluster has no free resources, and the queue is not allocatable.
+// 3. The cluster has no free resources, but the queue is allocatable.
+// 4. The node has sufficient aggregate resources, but PredicateFn fails because vNPU or vGPU resources are fragmented.
+// Same-queue preemption handles cases 1 and 2. Reclaim handles case 3. For case 4, normal preemption continues until
+// the predicate passes after enough victims are evicted.
+func preemptorFitsOnNode(ssn *framework.Session, queue *api.QueueInfo, preemptor *api.TaskInfo, node *api.NodeInfo) bool {
+	return ssn.Allocatable(queue, preemptor) &&
+		preemptor.InitResreq.LessEqual(node.FutureIdle(), api.Zero) &&
+		ssn.PredicateFn(preemptor, node) == nil
+}
+
+// taskEligibleToPreempt checks policy-only preconditions that do not depend on predicates.
 func (pmpt *Action) taskEligibleToPreempt(preemptor *api.TaskInfo) error {
 	if preemptor.Pod.Spec.PreemptionPolicy != nil && *preemptor.Pod.Spec.PreemptionPolicy == v1.PreemptNever {
 		return fmt.Errorf("not eligible to preempt other tasks due to preemptionPolicy is Never")
 	}
+	return nil
+}
 
+// nominatedNodeEligibleToPreempt decides whether a task carrying a NominatedNodeName
+// should still enter the preempt flow. It relies on PredicateFn and must run after
+// PrePredicateFn has initialized the task's pre-predicate state.
+func (pmpt *Action) nominatedNodeEligibleToPreempt(preemptor *api.TaskInfo) error {
 	nomNodeName := preemptor.Pod.Status.NominatedNodeName
-	if len(nomNodeName) > 0 {
-		nodeInfo, ok := pmpt.ssn.Nodes[nomNodeName]
-		if !ok {
-			return fmt.Errorf("not eligible due to the pod's nominated node is not found in the session")
-		}
+	if len(nomNodeName) == 0 {
+		return nil
+	}
 
-		err := pmpt.ssn.PredicateFn(preemptor, nodeInfo)
-		if err == nil {
-			return fmt.Errorf("not eligible due to the pod's nominated node is already schedulable, which should not happen as preemption means no node is schedulable")
-		}
+	nodeInfo, ok := pmpt.ssn.Nodes[nomNodeName]
+	if !ok {
+		// The nominated node may have been deleted before the preemptor bound.
+		// Its nomination is no longer useful, so allow normal preemption to
+		// select another candidate node.
+		return nil
+	}
 
+	err := pmpt.ssn.PredicateFn(preemptor, nodeInfo)
+	if err != nil {
 		fitError, ok := err.(*api.FitError)
 		if !ok {
 			return fmt.Errorf("not eligible due to the predicate returned a non-FitError error, the error is: %v", err)
 		}
 
-		// If the pod's nominated node is considered as UnschedulableAndUnresolvable by the predicate,
-		// then the pod should be considered for preempting again.
+		// If the nominated node is UnschedulableAndUnresolvable, the pod should be considered for preempting again.
 		if fitError.Status.ContainsUnschedulableAndUnresolvable() {
 			return nil
 		}
+	}
 
-		preemptorPodPriority := PodPriority(preemptor.Pod)
-		for _, p := range nodeInfo.Pods() {
-			if PodPriority(p) < preemptorPodPriority && podTerminatingByPreemption(p) {
-				// There is a terminating pod on the nominated node.
-				return fmt.Errorf("not eligible due to a terminating pod caused by preemption on the nominated node")
-			}
+	// Predicate success does not bypass this guard: if a lower-priority victim is already
+	// terminating on the nominated node, do not trigger another round of preemption there.
+	preemptorPodPriority := PodPriority(preemptor.Pod)
+	for _, p := range nodeInfo.Pods() {
+		if PodPriority(p) < preemptorPodPriority && podTerminatingByPreemption(p) {
+			return fmt.Errorf("not eligible due to a terminating pod caused by preemption on the nominated node")
 		}
 	}
 	return nil
@@ -453,7 +501,7 @@ func (pmpt *Action) topologyAwarePreempt(
 	filter func(*api.TaskInfo) bool,
 	predicateNodes []*api.NodeInfo,
 ) (bool, error) {
-	// Find all preemption candidates.
+	// Find all preemption candidates (dry run, no side effects on stmt).
 	candidates, nodeToStatusMap, err := pmpt.findCandidates(preemptor, filter, predicateNodes, stmt)
 	if err != nil && len(candidates) == 0 {
 		return false, err
@@ -471,23 +519,30 @@ func (pmpt *Action) topologyAwarePreempt(
 		return false, fmt.Errorf("no candidate node for preemption")
 	}
 
-	if status := prepareCandidate(bestCandidate, preemptor.Pod, stmt, ssn); !status.IsSuccess() {
-		return false, fmt.Errorf("failed to prepare candidate: %v", status)
-	}
+	// Use a temporary statement so that eviction side effects are only applied
+	// after the entire preemption attempt (evictions + pipeline) succeeds.
+	tmpStmt := framework.NewStatement(ssn)
 
-	if err := stmt.Pipeline(preemptor, bestCandidate.Name(), true); err != nil {
+	prepareCandidate(bestCandidate, preemptor.Pod, tmpStmt)
+	if err := tmpStmt.Pipeline(preemptor, bestCandidate.Name(), true); err != nil {
 		klog.Errorf("Failed to pipeline Task <%s/%s> on Node <%s>",
 			preemptor.Namespace, preemptor.Name, bestCandidate.Name())
-		if rollbackErr := stmt.UnPipeline(preemptor); rollbackErr != nil {
-			klog.Errorf("Failed to unpipeline Task %v on %v in Session %v for %v.",
-				preemptor.UID, bestCandidate.Name(), ssn.UID, rollbackErr)
-		}
+		// Pipeline failed: discard all evictions to prevent side effects.
+		tmpStmt.Discard()
+		return false, err
 	}
 
+	// Success: merge temporary statement into the caller's statement.
+	stmt.Merge(tmpStmt)
 	return true, nil
 }
 
-func (pmpt *Action) findCandidates(preemptor *api.TaskInfo, filter func(*api.TaskInfo) bool, predicateNodes []*api.NodeInfo, stmt *framework.Statement) ([]*candidate, map[string]api.Status, error) {
+func (pmpt *Action) findCandidates(
+	preemptor *api.TaskInfo,
+	filter func(*api.TaskInfo) bool,
+	predicateNodes []*api.NodeInfo,
+	stmt *framework.Statement,
+) ([]*candidate, map[string]api.Status, error) {
 	if len(predicateNodes) == 0 {
 		klog.V(3).Infof("No nodes are eligible to preempt task %s/%s", preemptor.Namespace, preemptor.Name)
 		return nil, nil, nil
@@ -507,20 +562,14 @@ func (pmpt *Action) findCandidates(preemptor *api.TaskInfo, filter func(*api.Tas
 }
 
 // prepareCandidate evicts the victim pods before nominating the selected candidate
-func prepareCandidate(c *candidate, pod *v1.Pod, stmt *framework.Statement, ssn *framework.Session) *api.Status {
+func prepareCandidate(c *candidate, pod *v1.Pod, stmt *framework.Statement) {
 	for _, victim := range c.Victims() {
 		klog.V(3).Infof("Try to preempt Task <%s/%s> for Task <%s/%s>",
 			victim.Namespace, victim.Name, pod.Namespace, pod.Name)
-		if err := stmt.Evict(victim, "preempt"); err != nil {
-			klog.Errorf("Failed to preempt Task <%s/%s> for Task <%s/%s>: %v",
-				victim.Namespace, victim.Name, pod.Namespace, pod.Name, err)
-			return api.AsStatus(err)
-		}
+		stmt.Evict(victim, "preempt")
 	}
 
 	metrics.RegisterPreemptionAttempts()
-
-	return nil
 }
 
 // podTerminatingByPreemption returns true if the pod is in the termination state caused by preempt action.
@@ -580,7 +629,14 @@ func (pmpt *Action) GetOffsetAndNumCandidates(numNodes int) (int, int) {
 	return rand.Intn(numNodes), pmpt.calculateNumCandidates(numNodes)
 }
 
-func (pmpt *Action) DryRunPreemption(preemptor *api.TaskInfo, potentialNodes []*api.NodeInfo, offset, numCandidates int, filter func(*api.TaskInfo) bool, stmt *framework.Statement) ([]*candidate, map[string]api.Status, error) {
+func (pmpt *Action) DryRunPreemption(
+	preemptor *api.TaskInfo,
+	potentialNodes []*api.NodeInfo,
+	offset int,
+	numCandidates int,
+	filter func(*api.TaskInfo) bool,
+	stmt *framework.Statement,
+) ([]*candidate, map[string]api.Status, error) {
 	candidates := newCandidateList(numCandidates)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -696,10 +752,7 @@ func SelectVictimsOnNode(
 		if err != nil {
 			return err
 		}
-
-		if err := nodeInfo.RemoveTask(rti); err != nil {
-			return err
-		}
+		nodeInfo.RemoveTask(rti)
 		return nil
 	}
 
@@ -735,10 +788,6 @@ func SelectVictimsOnNode(
 	}
 
 	klog.V(3).Infof("allVictims: %v", allVictims)
-
-	// Sort potentialVictims by pod priority from high to low, which ensures to
-	// reprieve higher priority pods first.
-	sort.Slice(allVictims, func(i, j int) bool { return k8sutil.MoreImportantPod(allVictims[i].Pod, allVictims[j].Pod) })
 
 	victimsQueue := ssn.BuildVictimsPriorityQueue(allVictims, preemptor)
 
@@ -799,6 +848,13 @@ func SelectVictimsOnNode(
 		}
 		klog.Infof("reprievePod for task: %v, fits: %v", pi.Name, fits)
 		return fits, nil
+	}
+
+	// Reverse potentialVictims to reprieve higher priority pods first.
+	// potentialVictims is collected from victimsQueue.Pop() which returns lower priority first,
+	// so we need to reverse it to ensure higher priority pods are reprieved first.
+	for i, j := 0, len(potentialVictims)-1; i < j; i, j = i+1, j-1 {
+		potentialVictims[i], potentialVictims[j] = potentialVictims[j], potentialVictims[i]
 	}
 
 	// Now we try to reprieve non-violating victims.

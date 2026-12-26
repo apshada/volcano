@@ -27,11 +27,13 @@ import (
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/topology"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
+	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/utils/cpuset"
 
 	nodeinfov1alpha1 "volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/cache"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/policy"
 	"volcano.sh/volcano/pkg/scheduler/plugins/numaaware/provider/cpumanager"
@@ -52,7 +54,6 @@ type numaPlugin struct {
 	hintProviders   []policy.HintProvider
 	assignRes       map[api.TaskID]map[string]api.ResNumaSets // map[taskUID]map[nodename][resourceName]cpuset.CPUSet
 	nodeResSets     map[string]api.ResNumaSets                // map[nodename][resourceName]cpuset.CPUSet
-	taskBindNodeMap map[api.TaskID]string
 }
 
 // New function returns prioritize plugin object.
@@ -60,7 +61,6 @@ func New(arguments framework.Arguments) framework.Plugin {
 	plugin := &numaPlugin{
 		pluginArguments: arguments,
 		assignRes:       make(map[api.TaskID]map[string]api.ResNumaSets),
-		taskBindNodeMap: make(map[api.TaskID]string),
 	}
 
 	plugin.hintProviders = append(plugin.hintProviders, cpumanager.NewProvider())
@@ -95,7 +95,6 @@ func (pp *numaPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 
 			node.Allocate(resNumaSets)
-			pp.taskBindNodeMap[event.Task.UID] = event.Task.NodeName
 		},
 		DeallocateFunc: func(event *framework.Event) {
 			node := pp.nodeResSets[event.Task.NodeName]
@@ -108,7 +107,6 @@ func (pp *numaPlugin) OnSessionOpen(ssn *framework.Session) {
 				return
 			}
 
-			delete(pp.taskBindNodeMap, event.Task.UID)
 			node.Release(resNumaSets)
 		},
 	})
@@ -256,35 +254,30 @@ func getNumaNodeCntForCPUID(cpus cpuset.CPUSet, cpuDetails topology.CPUDetails) 
 	return mask.Count()
 }
 
-func (pp *numaPlugin) OnSessionClose(ssn *framework.Session) {
-	if len(pp.taskBindNodeMap) == 0 {
+// OnSessionClose is a no-op: reservations are written from AddBindTask, not at session close.
+func (pp *numaPlugin) OnSessionClose(ssn *framework.Session) {}
+
+// SetupBindContextExtension carries the NUMA decision to the cache, which consumes it in AddBindTask.
+func (pp *numaPlugin) SetupBindContextExtension(_ *k8sframework.CycleState, bindCtx *cache.BindContext) {
+	task := bindCtx.TaskInfo
+	if task == nil || task.NodeName == "" {
 		return
 	}
-
-	allocatedResSet := make(map[string]api.ResNumaSets)
-	for taskID, nodeName := range pp.taskBindNodeMap {
-		if _, existed := pp.assignRes[taskID]; !existed {
-			continue
-		}
-
-		if _, existed := pp.assignRes[taskID][nodeName]; !existed {
-			continue
-		}
-
-		if _, existed := allocatedResSet[nodeName]; !existed {
-			allocatedResSet[nodeName] = make(api.ResNumaSets)
-		}
-
-		resSet := pp.assignRes[taskID][nodeName]
-		for resName, set := range resSet {
-			if _, existed := allocatedResSet[nodeName][resName]; !existed {
-				allocatedResSet[nodeName][resName] = cpuset.New()
-			}
-
-			allocatedResSet[nodeName][resName] = allocatedResSet[nodeName][resName].Union(set)
-		}
+	pp.Lock()
+	defer pp.Unlock()
+	resSets, ok := pp.assignRes[task.UID][task.NodeName]
+	if !ok {
+		return
 	}
+	// Copy: the cache keeps the reservation beyond this session.
+	bindCtx.Extensions[pp.Name()] = &numaReservation{resSets: resSets.Clone()}
+}
 
-	klog.V(4).Infof("[numaPlugin]allocatedResSet: %v", allocatedResSet)
-	ssn.UpdateSchedulerNumaInfo(allocatedResSet)
+// numaReservation implements cache.BindNumaReservation.
+type numaReservation struct {
+	resSets api.ResNumaSets
+}
+
+func (r *numaReservation) ReservedNumaSets() api.ResNumaSets {
+	return r.resSets
 }

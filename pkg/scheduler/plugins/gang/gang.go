@@ -100,6 +100,12 @@ func (gp *gangPlugin) OnSessionOpen(ssn *framework.Session) {
 
 		for _, preemptee := range preemptees {
 			job := ssn.Jobs[preemptee.Job]
+			if job == nil {
+				klog.Warningf("[gang] Skip preemptee <%s/%s>: job <%s> not found in session (orphaned task from deleted PodGroup)",
+					preemptee.Namespace, preemptee.Name, preemptee.Job)
+				continue
+			}
+
 			if _, found := jobOccupiedMap[job.UID]; !found {
 				jobOccupiedMap[job.UID] = job.ReadyTaskNum()
 			}
@@ -121,6 +127,14 @@ func (gp *gangPlugin) OnSessionOpen(ssn *framework.Session) {
 	// TODO(k82cn): Support preempt/reclaim batch job.
 	ssn.AddReclaimableFn(gp.Name(), preemptableFn)
 	ssn.AddPreemptableFn(gp.Name(), preemptableFn)
+
+	// Currently handles GangReclaim and GangPreempt only.
+	// Support for legacy task-level preempt/reclaim will be added in the future.
+	ssn.AddUnifiedEvictableFn(gp.Name(), func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+		// Gang-aware eviction uses the bundle model (safe/whole split) to manage
+		// MinAvailable constraints, so the plugin permits all candidates here.
+		return candidates, util.Permit
+	})
 
 	jobOrderFn := func(l, r interface{}) int {
 		lv := l.(*api.JobInfo)
@@ -221,6 +235,9 @@ func (gp *gangPlugin) OnSessionClose(ssn *framework.Session) {
 			continue
 		}
 		if !job.IsReady() {
+			if shouldSkipUnschedulableForReleasing(job) {
+				continue
+			}
 			schedulableTaskNum := func() (num int32) {
 				for _, task := range job.TaskStatusIndex[api.Pending] {
 					ctx := task.GetTransactionContext()
@@ -280,4 +297,25 @@ func (gp *gangPlugin) OnSessionClose(ssn *framework.Session) {
 	}
 
 	metrics.UpdateUnscheduleJobCount(unScheduleJobCount)
+}
+
+// shouldSkipUnschedulableForReleasing reports whether an unready job has enough
+// effective scheduled tasks to satisfy minAvailable. Releasing tasks still
+// assigned to nodes count because their Pods continue to occupy gang slots.
+// Pending or Pipelined tasks prevent this shortcut because they still require
+// scheduling.
+func shouldSkipUnschedulableForReleasing(job *api.JobInfo) bool {
+	scheduledReleasing := job.ReleasingScheduledTaskNum()
+	if scheduledReleasing == 0 {
+		return false
+	}
+
+	// Pending or Pipelined tasks still require the normal gang condition so they
+	// remain visible as work that needs to be scheduled.
+	if len(job.TaskStatusIndex[api.Pending]) > 0 || len(job.TaskStatusIndex[api.Pipelined]) > 0 {
+		return false
+	}
+
+	effectiveScheduled := job.ScheduledTaskNum() + scheduledReleasing
+	return effectiveScheduled >= job.MinAvailable
 }

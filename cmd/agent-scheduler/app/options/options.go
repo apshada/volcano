@@ -24,21 +24,19 @@ import (
 
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/component-base/config"
 	componentbaseconfigvalidation "k8s.io/component-base/config/validation"
 
 	voptions "volcano.sh/volcano/cmd/scheduler/app/options"
-	"volcano.sh/volcano/pkg/kube"
+	"volcano.sh/volcano/pkg/util"
 )
 
 const (
-	agentSchedulerName     = "agent-scheduler"
-	defaultSchedulerPeriod = time.Second
-	defaultResyncPeriod    = 0
-	defaultQueue           = "default"
-	defaultListenAddress   = ":8080"
-	defaultHealthzAddress  = ":11251"
-	defaultPluginsDir      = ""
+	defaultSchedulerName       = "agent-scheduler"
+	defaultShardName           = "agent-scheduler"
+	defaultResourceSyncTimeout = 60 * time.Second
+	defaultResyncPeriod        = 0
+	defaultListenAddress       = ":8080"
+	defaultHealthzAddress      = ":11251"
 
 	defaultQPS   = 2000.0
 	defaultBurst = 2000
@@ -54,44 +52,18 @@ const (
 
 // ServerOption is the main context object for the controller manager.
 type ServerOption struct {
-	KubeClientOptions kube.ClientOptions
-	CertFile          string
-	KeyFile           string
-	CaCertFile        string
-	CertData          []byte
-	KeyData           []byte
-	CaCertData        []byte
-	SchedulerName     string
-	SchedulerConf     string
-	ResyncPeriod      time.Duration
-	// leaderElection defines the configuration of leader election.
-	LeaderElection config.LeaderElectionConfiguration
-	// Deprecated: use ResourceNamespace instead.
-	LockObjectNamespace string
-	PrintVersion        bool
-	EnableMetrics       bool
-	ListenAddress       string
-	EnableCSIStorage    bool
-	EnableHealthz       bool
-	// HealthzBindAddress is the IP address and port for the health check server to serve on
-	// defaulting to :11251
-	HealthzBindAddress string
-	// Parameters for scheduling tuning: the number of feasible nodes to find and score
-	MinNodesToFind             int32
-	MinPercentageOfNodesToFind int32
-	PercentageOfNodesToFind    int32
+	*voptions.ServerOption
 
-	NodeSelector      []string
-	CacheDumpFileDir  string
-	EnableCacheDumper bool
-	NodeWorkerThreads uint32
-
-	// DisableDefaultSchedulerConfig indicates if the scheduler should fallback to default
-	// config if the current scheduler config is invalid
-	DisableDefaultSchedulerConfig bool
+	SchedulerName string
 
 	//Count of workers for scheduling
 	ScheduleWorkerCount uint32
+
+	//enable scheduling with shard
+	ShardingMode string
+
+	//Shard name for this scheduler
+	ShardName string
 }
 
 // DecryptFunc is custom function to parse ca file
@@ -102,7 +74,9 @@ var ServerOpts *ServerOption
 
 // NewServerOption creates a new CMServer with a default config.
 func NewServerOption() *ServerOption {
-	return &ServerOption{}
+	return &ServerOption{ServerOption: &voptions.ServerOption{
+		EnableCSIStorage: true,
+	}}
 }
 
 // AddFlags adds flags for a specific CMServer to the specified FlagSet.
@@ -117,7 +91,7 @@ func (s *ServerOption) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&s.LockObjectNamespace, "lock-object-namespace", "", "Define the namespace of the lock object; it is volcano-system by default.")
 	fs.MarkDeprecated("lock-object-namespace", "This flag is deprecated and will be removed in a future release. Please use --leader-elect-resource-namespace instead.")
 	// volcano scheduler will ignore pods with scheduler names other than specified with the option
-	fs.StringVar(&s.SchedulerName, "scheduler-name", agentSchedulerName, "vc-agent-scheduler will handle pods whose .spec.SchedulerName is same as scheduler-name")
+	fs.StringVar(&s.SchedulerName, "scheduler-name", defaultSchedulerName, "vc-agent-scheduler will handle pods whose .spec.SchedulerName is same as scheduler-name")
 	fs.StringVar(&s.SchedulerConf, "scheduler-conf", "", "The absolute path of scheduler configuration file")
 	fs.DurationVar(&s.ResyncPeriod, "resync-period", defaultResyncPeriod, "The default resync period for k8s native informer factory")
 	fs.BoolVar(&s.PrintVersion, "version", false, "Show version and quit")
@@ -135,20 +109,33 @@ func (s *ServerOption) AddFlags(fs *pflag.FlagSet) {
 	// The percentage of nodes that would be scored in each scheduling cycle; if <= 0, an adaptive percentage will be calculated
 	fs.Int32Var(&s.PercentageOfNodesToFind, "percentage-nodes-to-find", defaultPercentageOfNodesToFind, "The percentage of nodes to find and score, if <=0 will be calculated based on the cluster size")
 
-	fs.BoolVar(&s.EnableCSIStorage, "csi-storage", false,
-		"Enable tracking of available storage capacity that CSI drivers provide; it is false by default")
+	fs.BoolVar(&s.EnableCSIStorage, "csi-storage", true,
+		"When true (default), register CSIDriver and CSIStorageCapacity informers on the agent-scheduler cache; set false to reduce API watches. Does not disable kube VolumeBinding capacity checks.")
 	fs.BoolVar(&s.EnableHealthz, "enable-healthz", false, "Enable the health check; it is false by default")
 	fs.BoolVar(&s.EnableMetrics, "enable-metrics", false, "Enable the metrics function; it is false by default")
 	fs.StringSliceVar(&s.NodeSelector, "node-selector", nil, "volcano only work with the labeled node, like: --node-selector=volcano.sh/role:train --node-selector=volcano.sh/role:serving")
 	fs.BoolVar(&s.EnableCacheDumper, "cache-dumper", true, "Enable the cache dumper, it's true by default")
 	fs.StringVar(&s.CacheDumpFileDir, "cache-dump-dir", "/tmp", "The target dir where the json file put at when dump cache info to json file")
 	fs.Uint32Var(&s.NodeWorkerThreads, "node-worker-threads", defaultNodeWorkers, "The number of threads syncing node operations.")
+	fs.DurationVar(&s.ResourceSyncTimeout, "resource-sync-timeout", defaultResourceSyncTimeout, "timeout on waiting for handler handling initial resources synchronization before starting scheduler, default is 60s, 0 skip waiting")
 	fs.BoolVar(&s.DisableDefaultSchedulerConfig, "disable-default-scheduler-config", false, "The flag indicates whether the scheduler should avoid using the default configuration if the provided scheduler configuration is invalid.")
-	fs.Uint32Var(&s.ScheduleWorkerCount, "worker-count", defaultScheduleWorkerCount, "The flag indicates the number of worker threads for scheduling.")
+	fs.Uint32Var(&s.ScheduleWorkerCount, "scheduler-worker-count", defaultScheduleWorkerCount, "The flag indicates the number of worker threads scheduling in parallel")
+	fs.StringVar(&s.ShardingMode, "scheduler-sharding-mode", util.NoneShardingMode, "The node sharding mode for scheduling, the mode could be none(default, schedule pod without shard)|hard(schedule pod within nodes in shard)|soft(chedule pod within nodes in shard in priority)")
+	fs.StringVar(&s.ShardName, "scheduler-sharding-name", defaultShardName, "The name of shard used for this scheduler, scheduler schedule pods based on nodes in shard if sharding mode is hard/soft")
 }
 
 // CheckOptionOrDie check leader election flag when LeaderElection is enabled.
 func (s *ServerOption) CheckOptionOrDie() error {
+	s.ServerOption.ShardingMode = s.ShardingMode
+	s.ServerOption.ShardName = s.ShardName
+	return s.validateOptions()
+}
+
+// validateOptions validates agent scheduler-specific options.
+func (s *ServerOption) validateOptions() error {
+	if s.ScheduleWorkerCount <= 0 {
+		return fmt.Errorf("scheduler-worker-count must be greater than 0")
+	}
 	return componentbaseconfigvalidation.ValidateLeaderElectionConfiguration(&s.LeaderElection, field.NewPath("leaderElection")).ToAggregate()
 }
 
@@ -156,7 +143,7 @@ func (s *ServerOption) CheckOptionOrDie() error {
 func (s *ServerOption) RegisterOptions() {
 	ServerOpts = s
 	//some package from scheduler pkg rely on options defined in scheduler pkg
-	voptions.ServerOpts = voptions.NewServerOption()
+	voptions.ServerOpts = ServerOpts.ServerOption
 }
 
 // readCAFiles read data from ca file path

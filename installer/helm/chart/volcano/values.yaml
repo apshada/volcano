@@ -1,5 +1,6 @@
 basic:
   controller_image_name: "volcanosh/vc-controller-manager"
+  hypernode_controller_image_name: "volcanosh/vc-hypernode-controller-manager"
   scheduler_image_name: "volcanosh/vc-scheduler"
   agent_scheduler_image_name: "volcanosh/vc-agent-scheduler"
   admission_image_name: "volcanosh/vc-webhook-manager"
@@ -7,26 +8,47 @@ basic:
   admission_secret_name: "volcano-admission-secret"
   admission_config_file: "config/volcano-admission.conf"
   scheduler_config_file: "config/volcano-scheduler.conf"
+  namespace_queue_scheduler_config_file: "config/volcano-scheduler-namespacequeue.conf"
   agent_scheduler_config_file: "config/agent-scheduler.conf"
   image_pull_secret: ""
   image_pull_policy: "Always"
+  # Common image tag when a per-component tag below is unset or empty.
+  # Per-component keys override this only when set to a non-empty string.
   image_tag_version: "latest"
+  controller_image_tag_version: ""
+  hypernode_controller_image_tag_version: ""
+  scheduler_image_tag_version: ""
+  agent_scheduler_image_tag_version: ""
+  admission_image_tag_version: ""
+  agent_image_tag_version: ""
   admission_port: 8443
   image_registry: "docker.io"
+  # Port the admission, controller and scheduler components serve the /healthz
+  # endpoint on. It is passed to the components via --healthz-address and used
+  # by their liveness/readiness probes.
+  healthz_port: 11251
 custom:
   go_memlimit_enable: false
   metrics_enable: false
   admission_enable: true
   admission_replicas: 1
+  admission_init_ttl: 3600
+  admission_root_queue_protection_enable: true
   controller_enable: true
   controller_replicas: 1
   controller_metrics_enable: true
+  # Controls which process owns HyperNode reconciliation.
+  # Supported values: controller-manager, standalone, disabled.
+  hypernode_controller_mode: controller-manager
+  hypernode_controller_replicas: 1
+  hypernode_controller_metrics_enable: true
   scheduler_enable: true
   agent_scheduler_enable: false
   agent_scheduler_replicas: 1
   agent_scheduler_name: "agent-scheduler"
   scheduler_replicas: 1
   scheduler_metrics_enable: true
+  scheduler_unschedulable_job_cache_debug_metrics: false
   scheduler_pprof_enable: false
   scheduler_plugins_dir: ""
   scheduler_name: ~
@@ -37,24 +59,33 @@ custom:
   map_enable: false
   controller_kube_api_qps: 50
   controller_kube_api_burst: 100
+  hypernode_controller_kube_api_qps: 50
+  hypernode_controller_kube_api_burst: 100
   controller_worker_threads: 3
   controller_worker_threads_for_gc: 5
   controller_worker_threads_for_podgroup: 5
+  # Default: "*,-sharding-controller" (sharding-controller disabled by default)
+  # Do not explicitly enable hyperNode-controller in standalone or disabled mode.
+  controller_enabled_controllers: ~
   scheduler_kube_api_qps: 2000
   scheduler_kube_api_burst: 2000
   scheduler_schedule_period: 1s
   scheduler_node_worker_threads: 20
+  scheduler_job_updater_worker_num: ~
+  scheduler_task_updater_worker_num: ~
+  scheduler_percentage_nodes_to_find: ~
+  agent_scheduler_worker_count: 1
   enabled_admissions: "/jobs/mutate,/jobs/validate,/podgroups/validate,/queues/mutate,/queues/validate,/hypernodes/validate,/cronjobs/validate"
   colocation_enable: false
-  ignored_provisioners: ~
 # Override the configuration for agent.
 # For example:
-# agent_supported_features: "OverSubscription\,Eviction\,Resources"
+# agent_supported_features: "OverSubscription,Eviction,Resources"
 # agent_extend_resource_cpu_name: "example.com/cpu"
 # agent_extend_resource_memory_name: "example.com/memory"
   agent_supported_features: ~
   agent_extend_resource_cpu_name: ~
   agent_extend_resource_memory_name: ~
+  agent_kube_cgroup_root: ~
 
 # Override the configuration for admission, controller or scheduler.
 # For example:
@@ -118,6 +149,7 @@ custom:
   default_affinity: ~
   admission_affinity: ~
   controller_affinity: ~
+  hypernode_controller_affinity: ~
   scheduler_affinity: ~
   agent_affinity: ~
 
@@ -131,6 +163,7 @@ custom:
   default_tolerations: ~
   admission_tolerations: ~
   controller_tolerations: ~
+  hypernode_controller_tolerations: ~
   scheduler_tolerations: ~
   agent_tolerations:
   - key: "volcano.sh/offline-job-evicting"
@@ -151,6 +184,7 @@ custom:
   scheduler_sc: ~
   admission_sc: ~
   controller_sc: ~
+  hypernode_controller_sc: ~
   agent_sc: ~
 
 # Specify nodeSelector for all main Volcano components or per component
@@ -162,6 +196,7 @@ custom:
   admission_ns: ~
   scheduler_ns: ~
   controller_ns: ~
+  hypernode_controller_ns: ~
   kube_state_metrics_ns: ~
   agent_ns: ~
 
@@ -173,9 +208,11 @@ custom:
   admission_podLabels: ~
   scheduler_podLabels: ~
   controller_podLabels: ~
+  hypernode_controller_podLabels: ~
   admission_labels: ~
   scheduler_labels: ~
   controller_labels: ~
+  hypernode_controller_labels: ~
 
 # Specify labels for all Volcano helm chart objects except for CRDs
   common_labels: ~
@@ -193,6 +230,7 @@ custom:
   admission_resources: ~
   scheduler_resources: ~
   controller_resources: ~
+  hypernode_controller_resources: ~
   agent_resources: ~
 
 
@@ -221,6 +259,7 @@ custom:
   admission_log_level: 4
   scheduler_log_level: 3
   controller_log_level: 4
+  hypernode_controller_log_level: 4
 
 # Specify container security context for admission
 # For example:
@@ -240,6 +279,7 @@ custom:
   admission_init_csc: ~
   scheduler_main_csc: ~
   controller_main_csc: ~
+  hypernode_controller_main_csc: ~
   agent_main_csc:
     runAsNonRoot: true
     runAsUser: 1000
@@ -258,9 +298,113 @@ custom:
 
   # Specify feature gates for components
   scheduler_feature_gates: ~
+  admission_feature_gates: ~
+  controller_feature_gates: ~
+  namespace_queue_enable: false
 
-# Specify options for agent-scheduler
-  agent_scheduler_worker_count: 1
+# Specify options for scheduler sharding
+  agent_scheduler_sharding_mode: ~
+  agent_scheduler_sharding_name: ~
+  scheduler_sharding_mode: ~
+  scheduler_sharding_name: ~
+
+# Sharding ConfigMap configuration.
+# When sharding_configmap_enable is true a ConfigMap is created and the
+# sharding controller watches it for live-reloadable scheduler shard
+# specifications.  Changes take effect without a controller restart.
+#
+# schedulerConfigs defines one entry per scheduler that participates in
+# node sharding. Each entry specifies:
+#   name     - must match the scheduler's name in NodeShard CRDs
+#   type     - scheduler type, e.g. "volcano" or "agent"
+#   policies - ordered policy chain. Built-in policies include:
+#              allocation-rate (CPU-utilization filter/scorer),
+#              warmup (warmup-node scorer), and node-limit (min/max selector).
+#
+# shardSyncPeriod sets the interval between periodic full shard reconciliations.
+# Accepts Go duration strings ("30s", "2m", "1h").
+#
+# enableNodeEventTrigger controls whether node/pod events immediately trigger
+# shard reconciliation in addition to the periodic sync.
+#
+# Example:
+#   sharding_configmap_data: |
+#     schedulerConfigs:
+#       - name: agent-scheduler
+#         type: agent
+#         policies:
+#           - name: allocation-rate
+#             weight: 1
+#             arguments:
+#               minCPUUtil: 0.7
+#               maxCPUUtil: 1.0
+#           - name: warmup
+#             weight: 2
+#           - name: node-limit
+#             arguments:
+#               minNodes: 1
+#               maxNodes: 100
+#       - name: volcano
+#         type: volcano
+#         policies:
+#           - name: allocation-rate
+#             weight: 1
+#             arguments:
+#               minCPUUtil: 0.0
+#               maxCPUUtil: 0.69
+#           - name: node-limit
+#             arguments:
+#               minNodes: 1
+#               maxNodes: 100
+#     shardSyncPeriod: "60s"
+#     enableNodeEventTrigger: true
+  sharding_configmap_enable: true
+  sharding_configmap_data: ~
+
+# Liveness and readiness probes for the admission, controller and scheduler
+# components. Each probe can be tuned here, or disabled entirely by setting the
+# whole block to ~ (e.g. custom.admission_readiness_probe: ~).
+#
+# The admission service fronts all webhooks with failurePolicy: Fail and the
+# chart runs a single admission replica by default, so a failing readiness
+# probe would remove the only webhook endpoint. It is therefore disabled by
+# default; enable it (and raise custom.admission_replicas) if you want it.
+#
+# Liveness probes use conservative defaults so that slow initialization in
+# large clusters or transient CPU pressure/GC pauses do not cause unnecessary
+# restarts. Readiness probes are more responsive than liveness probes so that
+# a Pod's readiness is updated quickly without triggering a restart.
+  admission_liveness_probe:
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
+  admission_readiness_probe: ~
+  controller_liveness_probe:
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
+  controller_readiness_probe:
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+  scheduler_liveness_probe:
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
+  scheduler_readiness_probe:
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
 
 service:
   # @param service.ipFamilyPolicy [string], support SingleStack, PreferDualStack and RequireDualStack
@@ -273,5 +417,3 @@ service:
   #   - IPv6
   #   - IPv4
   ipFamilies: []
-
-

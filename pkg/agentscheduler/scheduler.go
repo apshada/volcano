@@ -40,7 +40,9 @@ import (
 	"volcano.sh/volcano/pkg/filewatcher"
 	schedulingapi "volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/conf"
-	"volcano.sh/volcano/pkg/scheduler/metrics"
+	schedulermetrics "volcano.sh/volcano/pkg/scheduler/metrics"
+
+	agentmetrics "volcano.sh/volcano/pkg/agentscheduler/metrics"
 )
 
 // Scheduler represents a "Volcano Agent Scheduler".
@@ -59,11 +61,13 @@ type Scheduler struct {
 	metricsConf        map[string]string
 	dumper             schedcache.Dumper
 	disableDefaultConf bool
-	workerCount        uint32
+	workerCount        int
+	shardingMode       string
 }
 
 type Worker struct {
 	framework *framework.Framework
+	index     int
 }
 
 // NewAgentScheduler returns a Scheduler
@@ -77,15 +81,15 @@ func NewAgentScheduler(config *rest.Config, opt *options.ServerOption) (*Schedul
 			return nil, fmt.Errorf("failed creating filewatcher for %s: %v", opt.SchedulerConf, err)
 		}
 	}
-
-	cache := schedcache.New(config, opt.SchedulerName, opt.NodeSelector, opt.NodeWorkerThreads, opt.ResyncPeriod)
+	cache := schedcache.New(config, opt)
 	scheduler := &Scheduler{
 		schedulerConf:      opt.SchedulerConf,
 		fileWatcher:        watcher,
 		cache:              cache,
 		dumper:             schedcache.Dumper{Cache: cache, RootDir: opt.CacheDumpFileDir},
 		disableDefaultConf: opt.DisableDefaultSchedulerConfig,
-		workerCount:        opt.ScheduleWorkerCount,
+		workerCount:        int(opt.ScheduleWorkerCount),
+		shardingMode:       opt.ShardingMode,
 	}
 
 	return scheduler, nil
@@ -106,16 +110,15 @@ func (sched *Scheduler) Run(stopCh <-chan struct{}) {
 
 	klog.V(2).Infof("Scheduler completes Initialization and start to run %d workers", sched.workerCount)
 	for i := range sched.workerCount {
-		worker := &Worker{}
+		worker := &Worker{index: i}
 		worker.framework = framework.NewFramework(sched.actions, sched.tiers, sched.cache, sched.configurations)
-		index := i
 		go func() {
 			for {
 				select {
 				case <-stopCh:
 					return
 				default:
-					worker.runOnce(index)
+					worker.runOnce()
 				}
 			}
 		}()
@@ -129,15 +132,9 @@ func (sched *Scheduler) Run(stopCh <-chan struct{}) {
 
 // runOnce executes a single scheduling cycle. This function is called periodically
 // as defined by the Scheduler's schedule period.
-func (worker *Worker) runOnce(index uint32) {
-	klog.V(4).Infof("Start scheduling in worker %d ...", index)
-	scheduleStartTime := time.Now()
-	defer klog.V(4).Infof("End scheduling in worker %d ...", index)
-	// Load ConfigMap to check which action is enabled.
-	conf.EnabledActionMap = make(map[string]bool)
-	for _, action := range worker.framework.Actions {
-		conf.EnabledActionMap[action.Name()] = true
-	}
+func (worker *Worker) runOnce() {
+	klog.V(4).Infof("Start scheduling in worker %d ...", worker.index)
+	defer klog.V(4).Infof("End scheduling in worker %d ...", worker.index)
 
 	schedCtx, err := worker.generateNextSchedulingContext()
 	if err != nil {
@@ -149,27 +146,39 @@ func (worker *Worker) runOnce(index uint32) {
 		return
 	}
 
+	scheduleStartTime := time.Now()
+
 	// Update snapshot from cache before scheduling
 	snapshot := worker.framework.GetSnapshot()
+	snapshotStart := time.Now()
 	if err := worker.framework.Cache.UpdateSnapshot(snapshot); err != nil {
-		klog.Errorf("Failed to update snapshot in worker %d: %v, skip this scheduling cycle", index, err)
+		klog.Errorf("Failed to update snapshot in worker %d: %v, skip this scheduling cycle", worker.index, err)
+		queue := worker.framework.Cache.SchedulingQueue()
+		if err := queue.AddUnschedulableIfNotPresent(klog.Background(), schedCtx.QueuedPodInfo, queue.SchedulingCycle()); err != nil {
+			klog.ErrorS(err, "Failed to add pod back to scheduling queue",
+				"pod", klog.KObj(schedCtx.QueuedPodInfo.Pod))
+		}
 		return
 	}
+	agentmetrics.UpdateUpdateSnapshotDuration(time.Since(snapshotStart))
+
+	worker.framework.Cache.OnWorkerStartSchedulingCycle(worker.index, schedCtx)
 
 	// TODO: Call OnCycleStart for all plugins
 	// worker.framework.OnCycleStart()
 
 	defer func() {
-		metrics.UpdateE2eDuration(metrics.Duration(scheduleStartTime))
+		agentmetrics.UpdateWorkerSchedulingCycleDuration(schedulermetrics.Duration(scheduleStartTime))
 		// TODO: Call OnCycleEnd for all plugins
 		// worker.framework.OnCycleEnd()
+		worker.framework.Cache.OnWorkerEndSchedulingCycle(worker.index)
 		worker.framework.ClearCycleState()
 	}()
 
 	for _, action := range worker.framework.Actions {
 		actionStartTime := time.Now()
 		action.Execute(worker.framework, schedCtx)
-		metrics.UpdateActionDuration(action.Name(), metrics.Duration(actionStartTime))
+		schedulermetrics.UpdateActionDuration(action.Name(), schedulermetrics.Duration(actionStartTime))
 	}
 }
 
@@ -195,6 +204,7 @@ func (worker *Worker) generateNextSchedulingContext() (*agentapi.SchedulingConte
 	task, exist := worker.framework.Cache.GetTaskInfo(schedulingapi.TaskID(podInfo.Pod.UID))
 	if !exist {
 		klog.Warningf("Task %s/%s not found in cache, skip scheduling", podInfo.Pod.Namespace, podInfo.Pod.Name)
+		queue.Done(podInfo.Pod.UID)
 		return nil, nil
 	}
 

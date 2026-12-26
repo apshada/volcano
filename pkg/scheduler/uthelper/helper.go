@@ -75,11 +75,9 @@ type TestCommonStruct struct {
 	Queues                    []*vcapisv1.Queue
 	PriClass                  []*schedulingv1.PriorityClass
 	ResourceQuotas            []*v1.ResourceQuota
-	// IgnoreProvisioners is the provisioners that need to be ignored
-	IgnoreProvisioners sets.Set[string]
-	PVs                []*v1.PersistentVolume
-	PVCs               []*v1.PersistentVolumeClaim
-	SCs                []*storagev1.StorageClass
+	PVs                       []*v1.PersistentVolume
+	PVCs                      []*v1.PersistentVolumeClaim
+	SCs                       []*storagev1.StorageClass
 	// DRA related resources
 	ResourceSlices []*resourcev1.ResourceSlice
 	DeviceClasses  []*resourcev1.DeviceClass
@@ -107,6 +105,12 @@ type TestCommonStruct struct {
 	// MinimalBindCheck true will only check both bind num, false by default.
 	MinimalBindCheck bool
 
+	// Shard test configuration (optional). When NodesInShard is non-nil/non-empty,
+	// RegisterSession caller should set options.ServerOpts and ssn.NodesInShard after session is created.
+	ShardingMode string
+	ShardName    string
+	NodesInShard []string
+
 	// fake interface instance when check results need
 	stop       chan struct{}
 	binder     cache.Binder
@@ -117,11 +121,11 @@ type TestCommonStruct struct {
 
 var _ Interface = &TestCommonStruct{}
 
-// RegisterSession open session with tiers and configuration, and mock schedulerCache with self-defined FakeBinder and FakeEvictor
-func (test *TestCommonStruct) RegisterSession(tiers []conf.Tier, config []conf.Configuration) *framework.Session {
+// RegisterSession opens a Session with the supplied scheduler configuration and options.
+func (test *TestCommonStruct) RegisterSession(tiers []conf.Tier, config []conf.Configuration, opts ...framework.SessionOption) *framework.Session {
 	schedulerCache := test.createSchedulerCache()
 	RegisterPlugins(test.Plugins)
-	test.ssn = framework.OpenSession(schedulerCache, tiers, config)
+	test.ssn = framework.OpenSession(schedulerCache, tiers, config, opts...)
 	return test.ssn
 }
 
@@ -158,11 +162,11 @@ func (test *TestCommonStruct) createSchedulerCache() *cache.SchedulerCache {
 	}
 	// need to immediately run the cache to make sure the resources are added
 	schedulerCache.Run(test.stop)
+	schedulerCache.WaitForCacheSync(test.stop)
 
 	for _, node := range test.Nodes {
 		schedulerCache.AddOrUpdateNode(node)
 	}
-	schedulerCache.IgnoredCSIProvisioners = test.IgnoreProvisioners
 	for _, pod := range test.Pods {
 		schedulerCache.AddPod(pod)
 	}

@@ -67,17 +67,22 @@ const (
 	Skip
 )
 
-var kubeClient *kubernetes.Clientset
+var kubeClient kubernetes.Interface
 
 func GetClient() kubernetes.Interface {
-	var err error
 	if kubeClient == nil {
-		kubeClient, err = NewClient()
+		client, err := NewClient()
 		if err != nil {
 			klog.ErrorS(err, "deviceshare initClient failed")
+		} else {
+			kubeClient = client
 		}
 	}
 	return kubeClient
+}
+
+func SetClient(client kubernetes.Interface) {
+	kubeClient = client
 }
 
 // NewClient connects to an API server
@@ -138,6 +143,42 @@ func PatchPodAnnotations(kubeClient kubernetes.Interface, pod *v1.Pod, annotatio
 		klog.Errorf("patch pod %v failed, %v", pod.Name, err)
 	}
 
+	return err
+}
+
+// RemovePodAnnotations deletes the given annotation keys from the Pod via an apiserver
+func RemovePodAnnotations(kubeClient kubernetes.Interface, pod *v1.Pod, keys []string) error {
+	if kubeClient == nil || pod == nil || pod.Annotations == nil {
+		return nil
+	}
+	present := false
+	for _, k := range keys {
+		if _, ok := pod.Annotations[k]; ok {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return nil
+	}
+	annotations := make(map[string]interface{}, len(keys))
+	for _, k := range keys {
+		annotations[k] = nil
+	}
+	patch := map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": annotations,
+		},
+	}
+	bytes, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = kubeClient.CoreV1().Pods(pod.Namespace).
+		Patch(context.Background(), pod.Name, k8stypes.StrategicMergePatchType, bytes, metav1.PatchOptions{})
+	if err != nil {
+		klog.Errorf("remove device annotations on pod %v failed, %v", pod.Name, err)
+	}
 	return err
 }
 

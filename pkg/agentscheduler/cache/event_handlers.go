@@ -36,8 +36,11 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 
+	nodeshardv1alpha1 "volcano.sh/apis/pkg/apis/shard/v1alpha1"
 	"volcano.sh/apis/pkg/apis/utils"
 	schedulingapi "volcano.sh/volcano/pkg/scheduler/api"
+	"volcano.sh/volcano/pkg/scheduler/metrics"
+	schedulercache "volcano.sh/volcano/pkg/schedulercommon/cache"
 )
 
 func isTerminated(status schedulingapi.TaskStatus) bool {
@@ -47,15 +50,19 @@ func isTerminated(status schedulingapi.TaskStatus) bool {
 func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 	if len(pi.NodeName) != 0 {
 		if _, found := sc.Nodes[pi.NodeName]; !found {
-			sc.Nodes[pi.NodeName] = schedulingapi.NewNodeInfo(nil)
-			sc.Nodes[pi.NodeName].Name = pi.NodeName
+			newNode := newNodeInfoListItem(schedulingapi.NewNodeInfo(nil))
+			sc.Nodes[pi.NodeName] = newNode
+			sc.Nodes[pi.NodeName].info.Name = pi.NodeName
 		}
 
 		node := sc.Nodes[pi.NodeName]
 		if !isTerminated(pi.Status) {
-			if err := node.AddTask(pi); err != nil {
+			if err := node.info.AddTask(pi); err != nil {
 				return err
 			}
+			sc.Nodes[pi.NodeName].info.Generation = nextGeneration()
+			sc.moveNodeToHead(pi.NodeName)
+			klog.V(5).Infof("Node %s updated by add task, generation incremented to %d", pi.NodeName, sc.Nodes[pi.NodeName].info.Generation)
 		} else {
 			klog.V(4).Infof("Pod <%v/%v> is in status %s.", pi.Namespace, pi.Name, pi.Status.String())
 		}
@@ -65,10 +72,7 @@ func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 }
 
 func (sc *SchedulerCache) NewTaskInfo(pod *v1.Pod) (*schedulingapi.TaskInfo, error) {
-	taskInfo := schedulingapi.NewTaskInfo(pod)
-	// Update BestEffort because the InitResreq maybe changes
-	taskInfo.BestEffort = taskInfo.InitResreq.IsEmpty()
-	return taskInfo, nil
+	return schedulingapi.NewTaskInfo(pod), nil
 }
 
 // Assumes that lock is already acquired.
@@ -97,9 +101,7 @@ func (sc *SchedulerCache) updatePod(oldPod, newPod *v1.Pod) error {
 		return nil
 	}
 
-	if err := sc.deletePod(oldPod); err != nil {
-		return err
-	}
+	sc.deletePod(oldPod)
 	//when delete pod, the ownerreference of pod will be set nil, just as orphan pod
 	if len(utils.GetController(newPod)) == 0 {
 		newPod.OwnerReferences = oldPod.OwnerReferences
@@ -107,9 +109,8 @@ func (sc *SchedulerCache) updatePod(oldPod, newPod *v1.Pod) error {
 	return sc.addPod(newPod)
 }
 
-func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) error {
+func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) {
 	// TODO need to refactoring
-	var nodeErr error
 	if len(ti.NodeName) != 0 {
 		// We don't need to delete tasks from the Nodes cache that are already terminated.
 		// These tasks will be cleaned up during the UpdatePod -> updatePod -> deletePod -> deleteTask sequence,
@@ -118,31 +119,23 @@ func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) error {
 		if !isTerminated(ti.Status) {
 			node := sc.Nodes[ti.NodeName]
 			if node != nil {
-				nodeErr = node.RemoveTask(ti)
+				sc.Nodes[ti.NodeName].info.Generation = nextGeneration()
+				sc.moveNodeToHead(ti.NodeName)
+				klog.V(5).Infof("Node %s updated by delete task, generation incremented to %d", ti.NodeName, sc.Nodes[ti.NodeName].info.Generation)
+				node.info.RemoveTask(ti)
 			}
 		}
 	}
-
-	if nodeErr != nil {
-		return schedulingapi.MergeErrors(nodeErr)
-	}
-
-	return nil
 }
 
 // Assumes that lock is already acquired.
-func (sc *SchedulerCache) deletePod(pod *v1.Pod) error {
+func (sc *SchedulerCache) deletePod(pod *v1.Pod) {
 	pi, exist := sc.GetTaskInfo(schedulingapi.TaskID(pod.UID))
 	if !exist {
 		// If it doesn't exist, then new a taskinfo, especially for those pods which are not scheduled by agent-scheduler or in restarting scenario
 		pi = schedulingapi.NewTaskInfo(pod)
 	}
-	if err := sc.deleteTask(pi); err != nil {
-		klog.Errorf("Failed to delete task from cache: %v", err)
-		return err
-	}
-
-	return nil
+	sc.deleteTask(pi)
 }
 
 // AddPodToCache add pod to scheduler cache
@@ -162,6 +155,9 @@ func (sc *SchedulerCache) AddPodToCache(obj interface{}) {
 		return
 	}
 	klog.V(3).Infof("Added pod <%s/%v> into cache.", pod.Namespace, pod.Name)
+	if pod.Spec.NodeName == "" {
+		metrics.UpdateTaskScheduleDuration(metrics.TaskStageWatched, metrics.Duration(pod.CreationTimestamp.Time))
+	}
 
 	// Currently we still use AssignedPodAdded and only care about pod affinity and pod topology spread,
 	// directly using MoveAllToActiveOrBackoffQueue may lead to a decrease in throughput.
@@ -186,7 +182,7 @@ func (sc *SchedulerCache) UpdatePodInCache(oldObj, newObj interface{}) {
 	}
 	klog.V(4).Infof("Updated pod <%s/%v> in cache.", oldPod.Namespace, oldPod.Name)
 
-	events := framework.PodSchedulingPropertiesChange(newPod, oldPod)
+	events := framework.PodSchedulingPropertiesChange(newPod, oldPod, false)
 	for _, evt := range events {
 		// Currently we still use AssignedPodUpdated and only care about pod affinity and pod topology spread,
 		// directly using MoveAllToActiveOrBackoffQueue may lead to a decrease in throughput.
@@ -205,11 +201,7 @@ func (sc *SchedulerCache) DeletePodFromCache(obj interface{}) {
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
 
-	err = sc.deletePod(pod)
-	if err != nil {
-		klog.Errorf("Failed to delete pod %v from cache: %v", pod.Name, err)
-		return
-	}
+	sc.deletePod(pod)
 
 	klog.V(3).Infof("Deleted pod <%s/%v> from cache.", pod.Namespace, pod.Name)
 
@@ -315,19 +307,21 @@ func (sc *SchedulerCache) AddOrUpdateNode(node *v1.Node) error {
 
 	var oldNode *v1.Node
 	if n, ok := sc.Nodes[node.Name]; ok {
-		oldNode = n.Node
+		oldNode = n.info.Node
 	}
 
 	if sc.Nodes[node.Name] != nil {
-		sc.Nodes[node.Name].SetNode(node)
+		sc.Nodes[node.Name].info.SetNode(node)
 		sc.removeNodeImageStates(node.Name)
-		// TODO The generation needs to be optimized to increment globally by one.
-		sc.Nodes[node.Name].Generation++
-		klog.V(5).Infof("Node %s added/updated, generation incremented to %d", node.Name, sc.Nodes[node.Name].Generation)
 	} else {
-		sc.Nodes[node.Name] = schedulingapi.NewNodeInfo(node)
+		newNode := newNodeInfoListItem(schedulingapi.NewNodeInfo(node))
+		sc.Nodes[node.Name] = newNode
 	}
-	sc.addNodeImageStates(node, sc.Nodes[node.Name])
+	sc.Nodes[node.Name].info.Generation = nextGeneration()
+	sc.moveNodeToHead(node.Name)
+	klog.V(5).Infof("Node %s added/updated, generation incremented to %d", node.Name, sc.Nodes[node.Name].info.Generation)
+
+	sc.addNodeImageStates(node, sc.Nodes[node.Name].info)
 
 	var nodeExisted bool
 	for _, name := range sc.NodeList {
@@ -373,9 +367,11 @@ func (sc *SchedulerCache) RemoveNode(nodeName string) error {
 		return fmt.Errorf("node <%s> does not exist", nodeName)
 	}
 
-	node := sc.Nodes[nodeName].Node
+	sc.Nodes[nodeName].info.Generation = nextGeneration()
+	klog.V(5).Infof("Node %s deleted, generation incremented to %d", nodeName, sc.Nodes[nodeName].info.Generation)
+	node := sc.Nodes[nodeName].info.Node
 
-	numaInfo := sc.Nodes[nodeName].NumaInfo
+	numaInfo := sc.Nodes[nodeName].info.NumaInfo
 	if numaInfo != nil {
 		klog.V(3).Infof("delete numatopo <%s/%s>", numaInfo.Namespace, numaInfo.Name)
 		err := sc.vcClient.NodeinfoV1alpha1().Numatopologies().Delete(context.TODO(), numaInfo.Name, metav1.DeleteOptions{})
@@ -392,13 +388,16 @@ func (sc *SchedulerCache) RemoveNode(nodeName string) error {
 }
 
 // AddNode add node to scheduler cache
-func (sc *SchedulerCache) AddNode(obj interface{}) {
+func (sc *SchedulerCache) AddNode(obj interface{}, isInInitialList bool) {
 	node, ok := obj.(*v1.Node)
 	if !ok {
 		klog.Errorf("Cannot convert to *v1.Node: %v", obj)
 		return
 	}
-	sc.nodeQueue.Add(node.Name)
+	sc.nodeQueue.Add(schedulercache.QueueObjectWrapper{Object: node.Name, IsInInitialList: isInInitialList})
+	if isInInitialList {
+		sc.nodeInitialEventTracker.Add(node.Name)
+	}
 }
 
 // UpdateNode update node to scheduler cache
@@ -413,7 +412,7 @@ func (sc *SchedulerCache) UpdateNode(oldObj, newObj interface{}) {
 		klog.Errorf("Cannot convert newObj to *v1.Node: %v", newObj)
 		return
 	}
-	sc.nodeQueue.Add(newNode.Name)
+	sc.nodeQueue.Add(schedulercache.QueueObjectWrapper{Object: newNode.Name, IsInInitialList: false})
 }
 
 // DeleteNode delete node from scheduler cache
@@ -433,7 +432,7 @@ func (sc *SchedulerCache) DeleteNode(obj interface{}) {
 		klog.Errorf("Cannot convert to *v1.Node: %v", t)
 		return
 	}
-	sc.nodeQueue.Add(node.Name)
+	sc.nodeQueue.Add(schedulercache.QueueObjectWrapper{Object: node.Name, IsInInitialList: false})
 }
 
 func (sc *SchedulerCache) SyncNode(nodeName string) error {
@@ -472,4 +471,51 @@ func (sc *SchedulerCache) nodeCanAddCache(node *v1.Node) bool {
 	}
 	klog.Infof("node %s ignore add/update/delete into schedulerCache", node.Name)
 	return false
+}
+
+// AddNodeShard add nodeshard to scheduler cache
+func (sc *SchedulerCache) AddNodeShard(obj interface{}) {
+	shard, ok := obj.(*nodeshardv1alpha1.NodeShard)
+	if !ok {
+		klog.Errorf("Cannot convert to *nodeshardv1alpha1.NodeShard: %v", obj)
+		return
+	}
+	sc.addOrUpdateNodeShard(shard)
+}
+
+// UpdateNodeShard update nodeshard to scheduler cache
+func (sc *SchedulerCache) UpdateNodeShard(oldObj, newObj interface{}) {
+	newShard, ok := newObj.(*nodeshardv1alpha1.NodeShard)
+	if !ok {
+		klog.Errorf("Cannot convert newObj to *nodeshardv1alpha1.NodeShard: %v", newObj)
+		return
+	}
+	sc.addOrUpdateNodeShard(newShard)
+}
+
+// DeleteNode delete nodeshard from scheduler cache
+func (sc *SchedulerCache) DeleteNodeShard(obj interface{}) {
+	shard, ok := obj.(*nodeshardv1alpha1.NodeShard)
+	if !ok {
+		klog.Errorf("Cannot convert to *nodeshardv1alpha1.NodeShard: %v", obj)
+		return
+	}
+	sc.deleteNodeShard(shard.Name)
+}
+
+func (sc *SchedulerCache) addOrUpdateNodeShard(shard *nodeshardv1alpha1.NodeShard) {
+	shardInfo := schedulingapi.NewNodeShardInfo(shard)
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	sc.NodeShards[shard.Name] = shardInfo
+	sc.ShardCoordinator.RefreshNodeShards(sc.NodeShards)
+}
+
+func (sc *SchedulerCache) deleteNodeShard(name string) {
+	if _, ok := sc.NodeShards[name]; ok {
+		sc.Mutex.Lock()
+		defer sc.Mutex.Unlock()
+		delete(sc.NodeShards, name)
+		sc.ShardCoordinator.RefreshNodeShards(sc.NodeShards)
+	}
 }

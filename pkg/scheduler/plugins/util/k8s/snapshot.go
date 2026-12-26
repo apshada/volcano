@@ -25,14 +25,19 @@ package k8s
 
 import (
 	"fmt"
+	"maps"
 
 	v1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
 	"volcano.sh/volcano/pkg/scheduler/api"
-	scheduler "volcano.sh/volcano/pkg/scheduler/framework"
 )
 
 // Snapshot is a snapshot of cache NodeInfo and NodeTree order. The scheduler takes a
@@ -41,8 +46,16 @@ type Snapshot struct {
 	fwkInfo
 	volcanoInfo
 
-	// Generation is the snapshot Generation, used to identify whether the snapshot is stale.
-	Generation int64
+	// generation is the snapshot generation, used to identify whether the snapshot is stale.
+	generation int64
+
+	// nodeNameToIndex maps node name to index in both nodeInfoList for O(1) lookup
+	nodeNameToIndex map[string]int
+	// affinityNodeIndex maps node name to index in havePodsWithAffinityNodeInfoList
+	affinityNodeIndex map[string]int
+	// antiAffinityNodeIndex maps node name to index in havePodsWithRequiredAntiAffinityNodeInfoList
+	antiAffinityNodeIndex map[string]int
+	NodesInBinder         map[string]int
 }
 
 // fwkInfo holds snapshot information from the kube-scheduler framework.
@@ -66,48 +79,69 @@ type volcanoInfo struct {
 	nodeInfoList []*api.NodeInfo
 }
 
-var _ framework.SharedLister = &Snapshot{}
+var _ fwk.SharedLister = &Snapshot{}
 
 // NewEmptySnapshot initializes a Snapshot struct and returns it.
 func NewEmptySnapshot() *Snapshot {
 	return &Snapshot{
 		fwkInfo: fwkInfo{
-			nodeInfoMap: make(map[string]fwk.NodeInfo),
+			nodeInfoMap:                      make(map[string]fwk.NodeInfo),
+			nodeInfoList:                     make([]fwk.NodeInfo, 0),
+			havePodsWithAffinityNodeInfoList: make([]fwk.NodeInfo, 0),
+			havePodsWithRequiredAntiAffinityNodeInfoList: make([]fwk.NodeInfo, 0),
 		},
 		volcanoInfo: volcanoInfo{
 			nodeInfoMap:  make(map[string]*api.NodeInfo),
 			nodeInfoList: make([]*api.NodeInfo, 0),
 		},
+		generation:            0,
+		nodeNameToIndex:       make(map[string]int),
+		affinityNodeIndex:     make(map[string]int),
+		antiAffinityNodeIndex: make(map[string]int),
 	}
 }
 
 // NewSnapshot initializes a Snapshot struct and returns it. It's only used in batch scheduler(session scheduling) now.
 // For agent scheduler(fast path scheduling), it needs to use NewEmptySnapshot and update the snapshot from cache incrementally.
 func NewSnapshot(nodeInfoMap map[string]fwk.NodeInfo) *Snapshot {
-	nodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	havePodsWithAffinityNodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	havePodsWithRequiredAntiAffinityNodeInfoList := make([]fwk.NodeInfo, 0, len(nodeInfoMap))
-	for _, v := range nodeInfoMap {
-		nodeInfoList = append(nodeInfoList, v)
-		if len(v.GetPodsWithAffinity()) > 0 {
-			havePodsWithAffinityNodeInfoList = append(havePodsWithAffinityNodeInfoList, v)
-		}
-		if len(v.GetPodsWithRequiredAntiAffinity()) > 0 {
-			havePodsWithRequiredAntiAffinityNodeInfoList = append(havePodsWithRequiredAntiAffinityNodeInfoList, v)
-		}
-	}
-
 	s := NewEmptySnapshot()
 	s.fwkInfo.nodeInfoMap = nodeInfoMap
-	s.fwkInfo.nodeInfoList = nodeInfoList
-	s.fwkInfo.havePodsWithAffinityNodeInfoList = havePodsWithAffinityNodeInfoList
-	s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = havePodsWithRequiredAntiAffinityNodeInfoList
+	s.fwkInfo.nodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	s.fwkInfo.havePodsWithAffinityNodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = make([]fwk.NodeInfo, 0, len(nodeInfoMap))
+	for name, node := range nodeInfoMap {
+		s.fwkInfo.nodeInfoList = append(s.fwkInfo.nodeInfoList, node)
+		if len(node.GetPodsWithAffinity()) > 0 {
+			s.affinityNodeIndex[name] = len(s.fwkInfo.havePodsWithAffinityNodeInfoList)
+			s.fwkInfo.havePodsWithAffinityNodeInfoList = append(s.fwkInfo.havePodsWithAffinityNodeInfoList, node)
+		}
+		if len(node.GetPodsWithRequiredAntiAffinity()) > 0 {
+			s.antiAffinityNodeIndex[name] = len(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList)
+			s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = append(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, node)
+		}
+	}
 
 	return s
 }
 
-// AddOrUpdateNode adds or updates node information in both fwkInfo and volcanoInfo.
-func (s *Snapshot) AddOrUpdateNode(nodeInfo *api.NodeInfo) {
+// UpdateNodeAffinityLists keeps the affinity node indexes in sync when a
+// scheduling trial adds or removes a Pod from an existing framework NodeInfo.
+func (s *Snapshot) UpdateNodeAffinityLists(nodeName string) {
+	if _, found := s.fwkInfo.nodeInfoMap[nodeName]; !found {
+		return
+	}
+	s.updateAffinityList(nodeName)
+	s.updateRequiredAntiAffinity(nodeName)
+}
+
+func (s *Snapshot) AddOrUpdateNodes(nodes []*api.NodeInfo) {
+	for _, node := range nodes {
+		s.addOrUpdateNode(node)
+	}
+}
+
+// addOrUpdateNode adds or updates node information in both fwkInfo and volcanoInfo.
+func (s *Snapshot) addOrUpdateNode(nodeInfo *api.NodeInfo) {
 	// Create Volcano NodeInfo
 	volcanoNodeInfo := nodeInfo.Clone()
 	nodeName := volcanoNodeInfo.Node.Name
@@ -115,151 +149,231 @@ func (s *Snapshot) AddOrUpdateNode(nodeInfo *api.NodeInfo) {
 	fwkNodeInfo := framework.NewNodeInfo(volcanoNodeInfo.Pods()...)
 	fwkNodeInfo.SetNode(volcanoNodeInfo.Node)
 
-	// Update volcano node information
-	if _, exists := s.volcanoInfo.nodeInfoMap[nodeName]; !exists {
-		// New node, add to list
-		s.volcanoInfo.nodeInfoList = append(s.volcanoInfo.nodeInfoList, volcanoNodeInfo)
+	idx, exists := s.nodeNameToIndex[nodeName]
+	if exists {
+		// Update existing node in both lists
+		s.volcanoInfo.nodeInfoList[idx] = volcanoNodeInfo
+		s.fwkInfo.nodeInfoList[idx] = fwkNodeInfo
 	} else {
-		// Update existing node in list
-		for i, n := range s.volcanoInfo.nodeInfoList {
-			if n.Node.Name == nodeName {
-				s.volcanoInfo.nodeInfoList[i] = volcanoNodeInfo
-				break
-			}
-		}
-	}
-	s.volcanoInfo.nodeInfoMap[nodeName] = volcanoNodeInfo
-
-	// Update framework node information
-	wasInAffinityList := false
-	wasInRequiredAntiAffinityList := false
-
-	// Check if node was in affinity lists
-	if oldNodeInfo, exists := s.fwkInfo.nodeInfoMap[nodeName]; exists {
-		if len(oldNodeInfo.GetPodsWithAffinity()) > 0 {
-			wasInAffinityList = true
-		}
-		if len(oldNodeInfo.GetPodsWithRequiredAntiAffinity()) > 0 {
-			wasInRequiredAntiAffinityList = true
-		}
-	}
-
-	if _, exists := s.fwkInfo.nodeInfoMap[nodeName]; !exists {
-		// New node, add to list
+		// New node, add to both lists and update index
+		idx = len(s.fwkInfo.nodeInfoList)
+		s.nodeNameToIndex[nodeName] = idx
 		s.fwkInfo.nodeInfoList = append(s.fwkInfo.nodeInfoList, fwkNodeInfo)
-	} else {
-		// Update existing node in list
-		for i, n := range s.fwkInfo.nodeInfoList {
-			if n.Node().Name == nodeName {
-				s.fwkInfo.nodeInfoList[i] = fwkNodeInfo
-				break
-			}
-		}
+		s.volcanoInfo.nodeInfoList = append(s.volcanoInfo.nodeInfoList, volcanoNodeInfo)
 	}
+	// Update maps
+	s.volcanoInfo.nodeInfoMap[nodeName] = volcanoNodeInfo
 	s.fwkInfo.nodeInfoMap[nodeName] = fwkNodeInfo
 
-	// Update affinity lists if needed
-	hasAffinityPods := len(fwkNodeInfo.GetPodsWithAffinity()) > 0
-	hasRequiredAntiAffinityPods := len(fwkNodeInfo.GetPodsWithRequiredAntiAffinity()) > 0
-
 	// Update havePodsWithAffinityNodeInfoList
-	s.updateAffinityList(&s.fwkInfo.havePodsWithAffinityNodeInfoList, nodeName, fwkNodeInfo,
-		wasInAffinityList, hasAffinityPods)
-
+	s.updateAffinityList(nodeName)
 	// Update havePodsWithRequiredAntiAffinityNodeInfoList
-	s.updateAffinityList(&s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, nodeName, fwkNodeInfo,
-		wasInRequiredAntiAffinityList, hasRequiredAntiAffinityPods)
+	s.updateRequiredAntiAffinity(nodeName)
+	klog.V(5).Infof("Updated node[%s] in snapshot, volcano node info: %v, k8s node info: %v", nodeInfo.Name, volcanoNodeInfo, fwkNodeInfo)
 }
 
 // DeleteNode removes node information from both fwkInfo and volcanoInfo.
 func (s *Snapshot) DeleteNode(nodeName string) {
-	// Remove from volcano map
-	delete(s.volcanoInfo.nodeInfoMap, nodeName)
-	// Remove from framework map
+	idx, exists := s.nodeNameToIndex[nodeName]
+	if !exists {
+		return
+	}
+	lastIdx := len(s.fwkInfo.nodeInfoList) - 1
+
+	if idx < lastIdx {
+		// Swap the node to be deleted with the last node.
+		lastNodeName := s.fwkInfo.nodeInfoList[lastIdx].Node().Name
+
+		// Swap fwkInfo.nodeInfoList
+		s.fwkInfo.nodeInfoList[idx] = s.fwkInfo.nodeInfoList[lastIdx]
+		s.fwkInfo.nodeInfoList = s.fwkInfo.nodeInfoList[:lastIdx]
+
+		// Swap volcanoInfo.nodeInfoList
+		s.volcanoInfo.nodeInfoList[idx] = s.volcanoInfo.nodeInfoList[lastIdx]
+		s.volcanoInfo.nodeInfoList = s.volcanoInfo.nodeInfoList[:lastIdx]
+
+		s.nodeNameToIndex[lastNodeName] = idx
+	} else {
+		s.fwkInfo.nodeInfoList = s.fwkInfo.nodeInfoList[:lastIdx]
+		s.volcanoInfo.nodeInfoList = s.volcanoInfo.nodeInfoList[:lastIdx]
+	}
+
+	delete(s.nodeNameToIndex, nodeName)
 	delete(s.fwkInfo.nodeInfoMap, nodeName)
+	delete(s.volcanoInfo.nodeInfoMap, nodeName)
 
-	// Remove from volcano list
-	for i, nodeInfo := range s.volcanoInfo.nodeInfoList {
-		// volcano list
-		if nodeInfo.Node.Name == nodeName {
-			s.volcanoInfo.nodeInfoList = append(s.volcanoInfo.nodeInfoList[:i], s.volcanoInfo.nodeInfoList[i+1:]...)
-			// framework list
-			if i < len(s.fwkInfo.nodeInfoList) && s.fwkInfo.nodeInfoList[i].Node().Name == nodeName {
-				s.fwkInfo.nodeInfoList = append(s.fwkInfo.nodeInfoList[:i], s.fwkInfo.nodeInfoList[i+1:]...)
-			} else {
-				// Fallback to scanning if order mismatch
-				for j, fwkNode := range s.fwkInfo.nodeInfoList {
-					if fwkNode.Node().Name == nodeName {
-						s.fwkInfo.nodeInfoList = append(s.fwkInfo.nodeInfoList[:j], s.fwkInfo.nodeInfoList[j+1:]...)
-						break
-					}
-				}
-			}
-			break
-		}
+	s.removeNodeFromAffinityList(nodeName)
+	s.removeNodeFromAntiAffinityList(nodeName)
+}
+
+// removeFromAffinityList remove node from the affinity list.
+func (s *Snapshot) removeNodeFromAffinityList(nodeName string) {
+	utilSwapDelete(
+		s.affinityNodeIndex,
+		&s.fwkInfo.havePodsWithAffinityNodeInfoList,
+		nodeName,
+	)
+}
+
+// removeNodeFromAntiAffinityList remove node from the anti affinity list.
+func (s *Snapshot) removeNodeFromAntiAffinityList(nodeName string) {
+	utilSwapDelete(
+		s.antiAffinityNodeIndex,
+		&s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList,
+		nodeName,
+	)
+}
+
+// utilSwapDelete removes an element from list by indexMap with swap-delete semantics.
+func utilSwapDelete(indexMap map[string]int, list *[]fwk.NodeInfo, nodeName string) {
+	idx, exists := indexMap[nodeName]
+	if !exists {
+		return
 	}
 
-	// Remove from havePodsWithAffinityNodeInfoList
-	for i, nodeInfo := range s.fwkInfo.havePodsWithAffinityNodeInfoList {
-		if nodeInfo.Node().Name == nodeName {
-			s.fwkInfo.havePodsWithAffinityNodeInfoList = append(
-				s.fwkInfo.havePodsWithAffinityNodeInfoList[:i],
-				s.fwkInfo.havePodsWithAffinityNodeInfoList[i+1:]...)
-			break
-		}
+	lastIdx := len(*list) - 1
+	if idx < lastIdx {
+		lastNodeName := (*list)[lastIdx].Node().Name
+		(*list)[idx] = (*list)[lastIdx]
+		indexMap[lastNodeName] = idx
 	}
 
-	// Remove from havePodsWithRequiredAntiAffinityNodeInfoList
-	for i, nodeInfo := range s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList {
-		if nodeInfo.Node().Name == nodeName {
-			s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList = append(
-				s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList[:i],
-				s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList[i+1:]...)
-			break
-		}
-	}
+	*list = (*list)[:lastIdx]
+	delete(indexMap, nodeName)
 }
 
 // RemoveDeletedNodesFromSnapshot removes nodes that are not in the cache from the snapshot
 func (s *Snapshot) RemoveDeletedNodesFromSnapshot(currentNodeNames map[string]bool) {
-	for nodeName := range s.volcanoInfo.nodeInfoMap {
+	nodesToDelete := make([]string, 0, len(s.nodeNameToIndex))
+	for nodeName := range s.nodeNameToIndex {
 		if !currentNodeNames[nodeName] {
-			s.DeleteNode(nodeName)
+			nodesToDelete = append(nodesToDelete, nodeName)
 		}
+	}
+	for _, nodeName := range nodesToDelete {
+		s.DeleteNode(nodeName)
 	}
 }
 
 // updateAffinityList updates an affinity list based on node changes
-func (s *Snapshot) updateAffinityList(list *[]fwk.NodeInfo, nodeName string, nodeInfo fwk.NodeInfo, wasInList, shouldBeInList bool) {
-	// Remove from list if it was there
-	if wasInList {
-		for i, n := range *list {
-			if n.Node().Name == nodeName {
-				*list = append((*list)[:i], (*list)[i+1:]...)
-				break
-			}
-		}
-	}
+func (s *Snapshot) updateAffinityList(nodeName string) {
+	hasAffinity := len(s.fwkInfo.nodeInfoMap[nodeName].GetPodsWithAffinity()) > 0
+	idx, exists := s.affinityNodeIndex[nodeName]
 
-	// Add to list if it should be there
-	if shouldBeInList {
-		*list = append(*list, nodeInfo)
+	switch {
+	case hasAffinity && !exists:
+		idx = len(s.fwkInfo.havePodsWithAffinityNodeInfoList)
+		s.fwkInfo.havePodsWithAffinityNodeInfoList =
+			append(s.fwkInfo.havePodsWithAffinityNodeInfoList, s.fwkInfo.nodeInfoMap[nodeName])
+		s.affinityNodeIndex[nodeName] = idx
+
+	case hasAffinity && exists:
+		s.fwkInfo.havePodsWithAffinityNodeInfoList[idx] = s.fwkInfo.nodeInfoMap[nodeName]
+
+	case !hasAffinity && exists:
+		s.removeNodeFromAffinityList(nodeName)
 	}
 }
 
-// Pods returns a PodLister
-func (s *Snapshot) Pods() scheduler.PodsLister {
+// updateAffinityList updates an affinity list based on node changes
+func (s *Snapshot) updateRequiredAntiAffinity(nodeName string) {
+	hasRequiredAntiAffinity := len(s.fwkInfo.nodeInfoMap[nodeName].GetPodsWithRequiredAntiAffinity()) > 0
+	idx, exists := s.antiAffinityNodeIndex[nodeName]
+
+	switch {
+	case hasRequiredAntiAffinity && !exists:
+		idx = len(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList)
+		s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList =
+			append(s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, s.fwkInfo.nodeInfoMap[nodeName])
+		s.antiAffinityNodeIndex[nodeName] = idx
+
+	case hasRequiredAntiAffinity && exists:
+		s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList[idx] = s.fwkInfo.nodeInfoMap[nodeName]
+
+	case !hasRequiredAntiAffinity && exists:
+		s.removeNodeFromAntiAffinityList(nodeName)
+	}
+}
+
+// PodFilter reports whether a Pod should be included when listing Pods.
+type PodFilter func(*v1.Pod) bool
+
+// PodsLister lists Pods by label or with an additional filter.
+type PodsLister interface {
+	List(selector labels.Selector) ([]*v1.Pod, error)
+	FilteredList(filter PodFilter, selector labels.Selector) ([]*v1.Pod, error)
+}
+
+// Pods returns the snapshot's Pod lister.
+func (s *Snapshot) Pods() PodsLister {
 	return podLister(s.fwkInfo.nodeInfoList)
 }
 
 // NodeInfos returns a NodeInfoLister.
-func (s *Snapshot) NodeInfos() framework.NodeInfoLister {
+func (s *Snapshot) NodeInfos() fwk.NodeInfoLister {
 	return s
 }
 
 // StorageInfos returns a StorageInfoLister.
-func (s *Snapshot) StorageInfos() framework.StorageInfoLister {
+func (s *Snapshot) StorageInfos() fwk.StorageInfoLister {
 	return s
+}
+
+// Volcano does not track kube-scheduler PodGroup state in this snapshot; return an empty state so
+// in-tree plugins that consult PodGroupStates keep working.
+type emptyPodGroupState struct{}
+
+func (emptyPodGroupState) AllPods() sets.Set[types.UID]        { return sets.Set[types.UID]{} }
+func (emptyPodGroupState) AllPodsCount() int                   { return 0 }
+func (emptyPodGroupState) UnscheduledPods() map[string]*v1.Pod { return nil }
+func (emptyPodGroupState) AssumedPods() sets.Set[types.UID]    { return sets.Set[types.UID]{} }
+func (emptyPodGroupState) AssignedPods() sets.Set[types.UID]   { return sets.Set[types.UID]{} }
+func (emptyPodGroupState) ScheduledPods() []*v1.Pod            { return nil }
+func (emptyPodGroupState) ScheduledPodsCount() int             { return 0 }
+
+type snapshotPodGroupStateLister struct{}
+
+func (snapshotPodGroupStateLister) Get(string, string) (fwk.PodGroupState, error) {
+	return emptyPodGroupState{}, nil
+}
+
+// PodGroupStates implements fwk.SharedLister (Kubernetes 1.36+).
+func (s *Snapshot) PodGroupStates() fwk.PodGroupStateLister {
+	return snapshotPodGroupStateLister{}
+}
+
+// Volcano does not track kube-scheduler PodGroups or CompositePodGroups in this snapshot.
+type snapshotPodGroupLister struct{}
+
+func (snapshotPodGroupLister) Get(namespace, name string) (*schedulingv1beta1.PodGroup, error) {
+	return nil, fmt.Errorf("pod group %s/%s not found in snapshot", namespace, name)
+}
+
+type snapshotCompositePodGroupLister struct{}
+
+func (snapshotCompositePodGroupLister) Get(namespace, name string) (*schedulingv1alpha3.CompositePodGroup, error) {
+	return nil, fmt.Errorf("composite pod group %s/%s not found in snapshot", namespace, name)
+}
+
+type snapshotCompositePodGroupStateLister struct{}
+
+func (snapshotCompositePodGroupStateLister) Get(namespace, name string) (fwk.CompositePodGroupState, error) {
+	return nil, fmt.Errorf("composite pod group state %s/%s not found in snapshot", namespace, name)
+}
+
+// PodGroups implements fwk.SharedLister (Kubernetes 1.37+).
+func (s *Snapshot) PodGroups() fwk.PodGroupLister {
+	return snapshotPodGroupLister{}
+}
+
+// CompositePodGroups implements fwk.SharedLister (Kubernetes 1.37+).
+func (s *Snapshot) CompositePodGroups() fwk.CompositePodGroupLister {
+	return snapshotCompositePodGroupLister{}
+}
+
+// CompositePodGroupStates implements fwk.SharedLister (Kubernetes 1.37+).
+func (s *Snapshot) CompositePodGroupStates() fwk.CompositePodGroupStateLister {
+	return snapshotCompositePodGroupStateLister{}
 }
 
 // VolcanoNodeInfos returns a list of volcano NodeInfo.
@@ -303,6 +417,11 @@ func (s *Snapshot) GetVolcanoNodeInfoList() []*api.NodeInfo {
 	return s.volcanoInfo.nodeInfoList
 }
 
+func (s *Snapshot) CloneNodesInBinder(nodesInBinder map[string]int) {
+	s.NodesInBinder = make(map[string]int, len(nodesInBinder))
+	maps.Copy(s.NodesInBinder, nodesInBinder)
+}
+
 type podLister []fwk.NodeInfo
 
 // List returns the list of pods in the snapshot.
@@ -312,7 +431,7 @@ func (p podLister) List(selector labels.Selector) ([]*v1.Pod, error) {
 }
 
 // FilteredList returns a filtered list of pods in the snapshot.
-func (p podLister) FilteredList(filter scheduler.PodFilter, selector labels.Selector) ([]*v1.Pod, error) {
+func (p podLister) FilteredList(filter PodFilter, selector labels.Selector) ([]*v1.Pod, error) {
 	// podFilter is expected to return true for most or all of the pods. We
 	// can avoid expensive array growth without wasting too much memory by
 	// pre-allocating capacity.
@@ -346,6 +465,11 @@ func (s *Snapshot) HavePodsWithRequiredAntiAffinityList() ([]fwk.NodeInfo, error
 	return s.fwkInfo.havePodsWithRequiredAntiAffinityNodeInfoList, nil
 }
 
+// HavePodsWithRequiredNonHostScopedAntiAffinityList stays empty: Volcano never enables InterPodAffinityHostnameFastPath.
+func (s *Snapshot) HavePodsWithRequiredNonHostScopedAntiAffinityList() ([]fwk.NodeInfo, error) {
+	return nil, nil
+}
+
 // Get returns the NodeInfo of the given node name.
 func (s *Snapshot) Get(nodeName string) (fwk.NodeInfo, error) {
 	if v, ok := s.fwkInfo.nodeInfoMap[nodeName]; ok && v.Node() != nil {
@@ -355,5 +479,18 @@ func (s *Snapshot) Get(nodeName string) (fwk.NodeInfo, error) {
 }
 
 func (s *Snapshot) IsPVCUsedByPods(key string) bool {
-	panic("not implemented")
+	for _, nodeInfo := range s.fwkInfo.nodeInfoList {
+		if nodeInfo.GetPVCRefCounts()[key] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) GetGeneration() int64 {
+	return s.generation
+}
+
+func (s *Snapshot) SetGeneration(currentGeneration int64) {
+	s.generation = currentGeneration
 }

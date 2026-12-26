@@ -21,6 +21,8 @@ reviewers:
   - archlitchi
   - JesseStutler
   - kingeasternsun
+  - hajnalmt
+  - devzizu
 approvers:
   - k82cn
   - kevin-wangzefeng
@@ -35,3 +37,6 @@ approvers:
   - hwdef
   - wangyang0616
   - JesseStutler
+  - archlitchi
+  - hajnalmt
+  - devzizu
